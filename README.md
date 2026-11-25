@@ -144,6 +144,41 @@ try {
 commit(app);
 ```
 
+### Failed Template Calls
+
+A tagged-template call prepares one segment before accepting it into the draft.
+If compilation, instantiation, value conversion, or `stage()` throws, that
+segment contributes no list entry or slot edits, and consumes no position or
+key. The original exception propagates; earlier accepted segments remain.
+You can catch the error and retry the same address:
+
+```js
+const row = (id, text) => list.html`<li #key${id}>${text}</li>`;
+
+reset(list);
+for (const item of items) {
+  try {
+    row(item.id, item.text);
+  } catch (error) {
+    row(item.id, 'Unable to display this item');
+  }
+}
+commit(list);
+```
+
+A failed first call does not start a replacement pass. An explicit `reset()` or
+`amend()` made beforehand still takes effect. If you omit the failed row from
+an existing replacement pass, commit removes it; an amendment leaves its old
+segment in place.
+
+This is segment preparation, not a transaction around callbacks. Successful
+calls and draft controls on existing captures are not undone when a surrounding
+call fails. Newly constructed, unpublished contract bodies and work owned only
+by them are abandoned without running lifecycle hooks. Interpolation expressions
+run before the tagged function is entered and are outside this boundary.
+Neither `commit()` nor live writes through `handle.set()` are allowed while a
+template call is being prepared.
+
 ## Slots And Template Syntax
 
 Templates support three kinds of slots:

@@ -183,8 +183,9 @@ function refOf(inst, name) {
 }
 
 function setTarget(ref, target) {
+  if (target) Object.setPrototypeOf(ref.inst, target.proto);
+  else Reflect.setPrototypeOf(ref.inst, null); // Revocation cannot depend on an extensible instance.
   ref.target = target;
-  Object.setPrototypeOf(ref.inst, target ? target.proto : null);
 }
 
 function detachRef(ref) {
@@ -208,11 +209,13 @@ function releaseOwner(ref) {
   setTarget(ref, null);
 }
 
-function linkChild(parentDraft, childRef) {
-  if (isOwnedAnchored(childRef) && !childRef.owners?.size
-    && (childRef.draft || childRef.target.parent !== parentDraft.ref.target)) return;
-  (parentDraft.children ??= new Set()).add(childRef);
-  (childRef.owners ??= new Set()).add(parentDraft);
+function linkChild(pending, childRef) {
+  const draft = pending.draft;
+  if (draft.children?.has(childRef) || (isOwnedAnchored(childRef) && !childRef.owners?.size
+    && (childRef.draft || childRef.target.parent !== draft.ref.target))) return;
+  (draft.children ??= new Set()).add(childRef);
+  (childRef.owners ??= new Set()).add(draft);
+  (pending.linked ??= []).push(childRef);
 }
 
 function discardDraft(rootDraft) {
@@ -282,21 +285,25 @@ function compile(builder, strings, target, pass) {
   return site;
 }
 
-function pickSegment(target, draft, site, keyed, key) {
-  let cursor = draft.used?.get(site);
-  if (!cursor) (draft.used ??= new Map()).set(site, cursor = { index: 0, keys: null });
-  if (keyed) {
-    const keys = cursor.keys ??= new Set();
-    if (keys.has(key)) throw new Error('temtie/core: duplicate key in one pass');
-    keys.add(key);
+function recordSegment(target, draft, site, keyed, key, prepare) {
+  const cursor = draft.used?.get(site) ?? { index: 0, keys: null };
+  if (keyed && cursor.keys?.has(key)) throw new Error('temtie/core: duplicate key in one pass');
+  const slotKey = keyed ? key : cursor.index;
+  const previous = target.buckets.get(site)?.[+keyed].get(slotKey);
+  const seg = previous ?? makeSegment(site, keyed, slotKey);
+  const edits = prepare(seg, !previous);
+
+  // Publication runs no callbacks or medium operations.
+  (draft.used ??= new Map()).set(site, cursor);
+  if (keyed) (cursor.keys ??= new Set()).add(key);
+  else cursor.index++;
+  if (!previous) (draft.created ??= []).push(seg);
+  appendSegment(draft, seg);
+  if (edits) {
+    if (!draft.edits) draft.edits = edits;
+    else for (const [binding, entry] of edits) draft.edits.set(binding, entry);
   }
-  const slotKey = keyed ? key : cursor.index++;
-  let seg = target.buckets.get(site)?.[+keyed].get(slotKey);
-  if (!seg) {
-    seg = makeSegment(site, keyed, slotKey);
-    (draft.created ??= []).push(seg);
-  }
-  return seg;
+  if (draft.calls) draft.calls.push(seg);
 }
 
 function appendSegment(draft, seg) {
@@ -315,27 +322,42 @@ function makeChannel(builder) {
     assertNotStaging(ref);
     const target = ref.target;
     if (!target) throw new Error('temtie/core: cannot stage into a detached capture');
-    const draft = ref.draft ?? beginDraft(ref, 'replace', 'render');
-    const site = compile(builder, strings, target, draft.pass),
-      template = site.template,
-      key = template.keySlot >= 0 ? values[template.keySlot] : undefined,
-      seg = pickSegment(target, draft, site, carriesIdentity(key), key),
-      fresh = draft.created?.at(-1) === seg;
-
-    const ev = debug.enabled && debug.emit({
-      type: 'stage', target, pass: draft.pass, segment: seg, template, fresh,
-      key, stack: debug.stacks ? new Error('stage') : undefined,
-    });
-
-    appendSegment(draft, seg);
-
+    const previous = ref.draft, draft = previous ?? makeDraft(ref, 'replace');
+    const pending = { draft, linked: null, claims: null, attached: null };
+    let accepted = false;
     STAGING.add(ref);
     try {
-      withCause(ev, () => resolveSegment(target, draft, seg, values));
+      if (!previous) debug.enabled && debug.emit({ type: 'call', target, pass: draft.pass, via: 'render' });
+      const site = compile(builder, strings, target, draft.pass), template = site.template,
+        key = template.keySlot >= 0 ? values[template.keySlot] : undefined;
+      recordSegment(target, draft, site, carriesIdentity(key), key, (seg, fresh) => {
+        const ev = debug.enabled && debug.emit({
+          type: 'stage', target, pass: draft.pass, segment: seg, template, fresh,
+          key, stack: debug.stacks ? new Error('stage') : undefined,
+        });
+        const edits = withCause(ev, () => resolveSegment(target, pending, seg, values));
+        if (ref.target !== target || ref.draft !== previous)
+          throw new Error('temtie/core: the recording target was abandoned while staging');
+        return edits;
+      });
+      ref.draft = draft;
+      accepted = true;
     } finally {
       STAGING.delete(ref);
+      if (!accepted) {
+        // Abandon only this construction, not successful calls on existing targets.
+        if (pending.linked) for (const child of pending.linked) {
+          draft.children?.delete(child);
+          child.owners?.delete(draft);
+        }
+        if (pending.claims) for (const claim of pending.claims) {
+          if (claim.draft) discardDraft(claim.draft);
+          detachRef(claim);
+        }
+        if (pending.attached) for (const child of pending.attached)
+          if (!child.owners?.size && !child.draft) detachRef(child);
+      }
     }
-    if (draft.calls) draft.calls.push(seg);
   };
 }
 
@@ -434,35 +456,33 @@ const DEST = {
   },
 };
 
-function resolveSegment(target, draft, seg, values) {
-  let edits = draft.edits;
-  const setSlot = (binding, entry) => (edits ??= draft.edits = new Map()).set(binding, entry);
+function resolveSegment(target, pending, seg, values) {
+  let edits = null;
+  const setSlot = (binding, entry) => (edits ??= new Map()).set(binding, entry);
 
   for (const binding of seg.bindings) {
     const raw = values[binding.slot];
     if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
       const spec = raw[VALUE];
       if (spec !== undefined) {
-        setSlot(binding, resolveClaim(target, draft, binding, spec, raw));
+        setSlot(binding, resolveClaim(target, pending, binding, spec, raw));
         continue;
       }
       const child = raw[PRIVATE];
       if (child) {
-        setSlot(binding, resolveBody(target, draft, binding, child));
+        setSlot(binding, resolveBody(target, pending, binding, child));
         continue;
       }
     }
     const val = binding.dest.kind === HOLE.CHILD ? coerceChild(raw) : raw;
     const occ = binding.occupant;
-    if (!draft.tentative && occ?.kind === 'plain' && same(occ.prev, val)) {
-      edits?.delete(binding);
-      continue;
-    }
+    if (!pending.draft.tentative && occ?.kind === 'plain' && same(occ.prev, val)) continue;
     setSlot(binding, val);
   }
+  return edits;
 }
 
-function resolveBody(parentTarget, draft, binding, childRef) {
+function resolveBody(parentTarget, pending, binding, childRef) {
   if (!binding.dest.container)
     throw new Error('temtie/core: a spread hole cannot host a target');
   if (childRef.spec)
@@ -470,13 +490,15 @@ function resolveBody(parentTarget, draft, binding, childRef) {
 
   if (!childRef.target) {
     const occ = binding.occupant;
+    (pending.attached ??= []).push(childRef);
     setTarget(childRef, occ?.kind === 'body' ? occ.body : makeTarget(parentTarget.proto, childRef));
   }
-  linkChild(draft, childRef);
+  linkChild(pending, childRef);
   return { [STAGED]: true, ref: childRef };
 }
 
-function resolveClaim(parentTarget, draft, binding, spec, raw) {
+function resolveClaim(parentTarget, pending, binding, spec, raw) {
+  const draft = pending.draft;
   if ((typeof spec !== 'object' || spec === null) && typeof spec !== 'function')
     throw new TypeError('temtie/core: contract value requires a descriptor or function under Symbol.for("temtie.value")');
   if (!binding.dest.container)
@@ -495,9 +517,10 @@ function resolveClaim(parentTarget, draft, binding, spec, raw) {
       body: null, alive: true, usedHole: false, handle: null, binding: null,
     });
     if (body && !body.owner) body.owner = claim;
+    if (body) (pending.claims ??= []).push(claim);
   }
   if (stageFn) {
-    linkChild(draft, claim);
+    linkChild(pending, claim);
     stageFn(claim.inst, reused && claim.staged !== UNSET ? claim.staged : undefined, raw);
   }
   return { [STAGED]: true, ref: stageFn ? claim : null, claim, next: raw };
@@ -515,6 +538,7 @@ function handleOf(claim) {
     handle.set = (value) => {
       if (!claim.alive) return;
       assertCanStage('write through handle.set()');
+      if (STAGING.size) throw new Error('temtie/core: cannot write through handle.set() while staging');
       claim.usedHole = true;
       writeHole(binding, dest.kind === HOLE.CHILD ? coerceChild(value) : value);
     };
@@ -602,14 +626,16 @@ function replayDraft(node, target, byRef) {
   const draft = makeDraft(node.ref, orig.mode, target, false);
   draft.pass = orig.pass;
   for (const prev of orig.calls) {
-    const seg = pickSegment(target, draft, prev.site, prev.keyed, prev.key);
-    appendSegment(draft, seg);
-    for (let i = 0; i < seg.bindings.length; i++) {
-      const old = prev.bindings[i], binding = seg.bindings[i], entry = orig.edits.get(old);
-      (draft.edits ??= new Map()).set(binding, entry);
-      const child = entry?.[STAGED] && entry.ref && byRef.get(entry.ref);
-      if (child?.entry && child.parentNode === node && child.anchor === old) child.anchor = binding;
-    }
+    recordSegment(target, draft, prev.site, prev.keyed, prev.key, (seg) => {
+      const edits = new Map();
+      for (let i = 0; i < seg.bindings.length; i++) {
+        const old = prev.bindings[i], binding = seg.bindings[i], entry = orig.edits.get(old);
+        edits.set(binding, entry);
+        const child = entry?.[STAGED] && entry.ref && byRef.get(entry.ref);
+        if (child?.entry && child.parentNode === node && child.anchor === old) child.anchor = binding;
+      }
+      return edits;
+    });
   }
   node.draft = draft;
 }
