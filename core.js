@@ -598,8 +598,6 @@ function replayDraft(node, target, byRef) {
     }
   }
   node.draft = draft;
-  if (orig.mode === 'amend' && node.children)
-    node.children = node.children.filter(child => child.entry || !draft.edits?.has(child.anchor));
 }
 
 // Pass 1 (DOM-free, non-mutating on existing state): resolve winners, tentative replays, and cycles.
@@ -644,13 +642,21 @@ function planCommit(rootRef) {
       if (owned) reservedTargets.add(owned);
       const baseTarget = owned ?? seeded.get(ref);
       if (baseTarget?.children.size) {
-        let keepMark = 0;
+        let keepMark = 0, overwritten = null;
         if (draft && draft.mode !== 'amend') {
           keepMark = ++PASS;
           for (const seg of nextListOf(draft, baseTarget.committed)) seg.keepPass = keepMark;
+        } else if (draft?.calls && (ref.target !== baseTarget || draft.baseRev !== baseTarget.rev)) {
+          // Resolve amended row addresses before their old children can influence Plan.
+          overwritten = new Set();
+          for (const prev of draft.calls) {
+            const seg = baseTarget.buckets.get(prev.site)?.[+prev.keyed].get(prev.key);
+            if (seg) overwritten.add(seg);
+          }
         }
         for (const child of baseTarget.children) {
-          if (!draft || ((draft.mode === 'amend' || child.anchor.seg.keepPass === keepMark) && !draft.edits?.has(child.anchor)))
+          const edited = overwritten ? overwritten.has(child.anchor.seg) : draft?.edits?.has(child.anchor);
+          if (!draft || ((draft.mode === 'amend' || child.anchor.seg.keepPass === keepMark) && !edited))
             attachRef(child.owner, child.anchor, node);
         }
       }
