@@ -179,6 +179,15 @@ run before the tagged function is entered and are outside this boundary.
 Neither `commit()` nor live writes through `handle.set()` are allowed while a
 template call is being prepared.
 
+### Commit Failures
+
+Plan rejection consumes no drafts and leaves live output untouched. Apply is not
+rolled back: a throwing target stops, independent sibling captures continue, and
+unreached child captures retain their pending drafts. Targets publish ownership
+before fallible insertions or removals, so a subsequent `commit()` can finish
+placing owned ranges and `reset()` removes partially applied or retiring output.
+Multiple errors in one commit throw an `AggregateError`.
+
 ## Slots And Template Syntax
 
 Templates support three kinds of slots:
