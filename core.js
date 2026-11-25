@@ -410,9 +410,23 @@ const DEST = {
   [HOLE.ATTR]: {
     kind: HOLE.ATTR,
     container: (binding) => binding.container ??= binding.builder.createRoot(),
+    after(binding) {
+      const builder = binding.builder, container = binding.dest.container(binding);
+      const head = binding.head ??= builder.createMarker();
+      if (builder.parent(head) !== container) builder.insert(container, head);
+      return head;
+    },
     write: (binding, value) => binding.builder.setProp(binding.node, binding.prop, value),
     clear: (binding) => binding.builder.unsetProp(binding.node, binding.prop),
     deliver: (binding) => binding.builder.setProp(binding.node, binding.prop, binding.dest.container(binding)),
+    vacate(binding, moving = null, nextKind = null) {
+      if (!binding.container) return;
+      if (moving) parkSegs(moving);
+      if (binding.head && binding.builder.parent(binding.head)) binding.builder.remove(binding.head, binding.head);
+      binding.head = null;
+      if (nextKind !== 'plain') binding.dest.clear(binding);
+      binding.container = null;
+    },
   },
   [HOLE.SPREAD]: {
     kind: HOLE.SPREAD,
@@ -760,8 +774,10 @@ function evictSegs(segs, liveTargets, applied, errors = null) {
   for (let i = segs.length - 1; i >= 0; i--) {
     const seg = segs[i], parked = seg.parked;
     seg.parked = null;
-    if (parked) continue;
-    const remove = () => { if (seg.builder.parent(seg.start)) seg.builder.remove(seg.start, seg.end); };
+    const remove = () => {
+      for (const binding of seg.bindings) binding.dest.vacate?.(binding);
+      if (!parked && seg.builder.parent(seg.start)) seg.builder.remove(seg.start, seg.end);
+    };
     if (errors) tryStep(errors, remove);
     else remove();
   }
@@ -793,6 +809,10 @@ function placeChain(target, anchor, list) {
 function deliver(target, anchor) {
   if (!anchor.dest.deliver) return;
   target.dirty = true; // The receiver may consume some or all of the fragment.
+  if (!target.committed.length && anchor.head) {
+    if (anchor.builder.parent(anchor.head)) anchor.builder.remove(anchor.head, anchor.head);
+    anchor.head = null;
+  }
   debug.enabled && debug.emit({ type: 'deliver', target, binding: anchor });
   anchor.dest.deliver(anchor);
 }
@@ -812,6 +832,7 @@ function vacateBinding(binding, occ, nextKind, liveTargets, applied, keepBody = 
   if (!occ.body || occ.body === keepBody) return;
   if (liveTargets?.has(occ.body)) parkSegs(occ.body);
   else if (occ.body.committed.length) evictSegs(occ.body.committed.splice(0), liveTargets, applied);
+  binding.dest.vacate?.(binding, null, nextKind);
 }
 
 function setOccupant(binding, next, liveTargets, applied) {
@@ -901,8 +922,10 @@ function applyOne(node, byRef, liveTargets, applied) {
     vacateBinding(anchor, anchor.occupant, incoming.kind, liveTargets, applied, target);
   if (target.anchor && target.anchor !== anchor) {
     const host = target.anchor;
-    if (host.occupant === target.occ) host.occupant = null;
-    host.dest.vacate?.(host);
+    if (!host.occupant || host.occupant === target.occ) {
+      host.occupant = null;
+      host.dest.vacate?.(host, target);
+    }
   }
 
   const moving = needsPlace(target, anchor);
@@ -921,7 +944,7 @@ function applyOne(node, byRef, liveTargets, applied) {
       setOccupant(anchor, incoming, null, null);
     }
     if (!draft) {
-      if (moving && next.length) deliver(target, anchor);
+      if (moving) deliver(target, anchor);
       return;
     }
     target.committed = next;

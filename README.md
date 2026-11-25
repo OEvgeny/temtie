@@ -162,6 +162,31 @@ Templates support three kinds of slots:
 Captures can be placed in both child slots and attribute/property slots (passing
 rendered fragments as props). Spread slots only accept plain prop objects.
 
+### Attribute / Property Capture Protocol
+
+A property capture delivers its rendered fragment through the builder's
+`setProp()` operation:
+
+- **Vacant:** moving the capture away or removing its host clears the previous
+  assignment through `unsetProp()`. Nodes that are moving are preserved before
+  the receiver is cleared.
+- **Occupied but empty:** an empty target still delivers an empty fragment;
+  the receiver is notified rather than left with its previous contents.
+- **Untouched:** a fresh capture in an occupied slot adopts the existing output.
+  Call `reset(capture)` after slotting it when you mean to render nothing.
+
+The nodes remain Temtie-owned: receivers may adopt them, but must not destroy
+nodes that Temtie has moved away. Fragments may contain internal marker nodes;
+receivers should treat them as boundaries, not content. Temtie reuses the
+leading boundary across deliveries
+and removes it when the property capture leaves. A receiver that consumes the
+fragment requires its nodes to be gathered again before the next delivery;
+those transport moves are separate from the minimal keyed reordering inside
+an unconsumed fragment.
+
+For custom DOM accessors, use the receiver's `Symbol.for('temtie.propNames')`
+set to make both assignment and clearing explicitly property-based.
+
 ### Syntax Rules
 
 The template parser is deliberately small and strict — malformed templates throw
