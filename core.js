@@ -22,7 +22,6 @@ const STAGING = new Set();
 
 let PASS = 0;
 let PHASE = IDLE;
-let PLANNED = null;
 
 const same = (a, b) => a === b || (a !== a && b !== b);
 const carriesIdentity = (key) => key !== undefined && key !== null && key !== true && key !== false;
@@ -91,11 +90,21 @@ export function commit(inst) {
 
   withCause(ev, () => {
     const plan = planCommit(rootRef);
+    // Protect planned inputs from departing owners without consuming unvisited drafts.
+    for (const node of plan.steps) {
+      if (node[STAGED]) continue;
+      const ref = node.ref;
+      clearOwners(ref);
+      if (ref.draft) {
+        dropFrom(ref.draft.children, 'owners', ref.draft);
+        ref.draft.children = null;
+      }
+    }
+
     const applied = { leaving: new Set(), releases: [], commits: [] };
     const errors = [];
 
     PHASE = APPLY;
-    PLANNED = plan.byRef;
     try {
       for (const node of plan.steps) {
         if (node[STAGED]) {
@@ -116,7 +125,6 @@ export function commit(inst) {
         }
       }
       disposeBodies(applied, plan.liveTargets);
-      PLANNED = null;
       for (let i = plan.steps.length - 1; i >= 0; i--) {
         const node = plan.steps[i];
         if (!node[STAGED])
@@ -145,7 +153,6 @@ export function commit(inst) {
       if (errors.length === 1) throw errors[0];
       if (errors.length > 1) throw new AggregateError(errors, 'temtie/core: multiple errors during cleanup');
     } finally {
-      PLANNED = null;
       PHASE = IDLE;
     }
   });
@@ -215,36 +222,21 @@ const dropFrom = (set, key, self) => {
   if (set) for (const x of set) x[key]?.delete(self);
 };
 
-function findAnchoredOwner(ref) {
-  if (!ref.owners?.size) return null;
-  const seen = new Set([ref]);
-  for (const cur of seen) if (cur.owners) for (const d of cur.owners) {
-    const p = d.ref;
-    if (isOwnedAnchored(p)) return p.target;
-    seen.add(p);
-  }
-  return null;
+function clearOwners(ref) {
+  dropFrom(ref.owners, 'children', ref);
+  ref.owners = null;
 }
 
 function releaseOwner(ref) {
-  const nextParent = !ref.spec && findAnchoredOwner(ref);
-  if (nextParent) {
-    if (ref.draft) {
-      if (ref.target) preserveDraft(ref.target, ref.draft);
-      ref.draft.scoped = true;
-    }
-    setTarget(ref, makeTarget(nextParent.proto, ref));
-    return;
-  }
   if (ref.draft) discardDraft(ref.draft);
-  dropFrom(ref.owners, 'children', ref);
-  ref.owners = null;
+  clearOwners(ref);
   setTarget(ref, null);
 }
 
 function linkChild(pending, childRef) {
   const draft = pending.draft;
-  if (draft.children?.has(childRef)) return;
+  if (draft.children?.has(childRef) || (isOwnedAnchored(childRef) && !childRef.owners?.size
+    && (childRef.draft || childRef.target.parent !== draft.ref.target))) return;
   (draft.children ??= new Set()).add(childRef);
   (childRef.owners ??= new Set()).add(draft);
   (pending.linked ??= []).push(childRef);
@@ -260,15 +252,9 @@ function discardDraft(rootDraft) {
     }
   }
   const keep = new Set();
-  for (const ref of refs) {
-    if (ref === rootDraft.ref) continue;
-    if (PLANNED?.has(ref) || (isOwnedAnchored(ref) && ref.draft && !ref.draft.scoped)) {
-      keep.add(ref);
-      continue;
-    }
+  for (const ref of refs)
     if (ref.owners) for (const parent of ref.owners) if (!dead.has(parent)) { keep.add(ref); break; }
-  }
-  // External owners and independent anchored drafts retain reachable work, not the explicitly discarded pass.
+  // External owners retain reachable work, but not the explicitly discarded pass.
   for (const ref of keep) {
     const draft = ref.draft;
     if (!draft || draft === rootDraft || !dead.delete(draft)) continue;
@@ -279,14 +265,13 @@ function discardDraft(rootDraft) {
     dropFrom(d.children, 'owners', d);
     d.children = null;
   }
-  for (const ref of refs) if (!PLANNED?.has(ref) && !ref.owners?.size && !ref.draft) detachRef(ref);
+  for (const ref of refs) if (!ref.owners?.size && !ref.draft) detachRef(ref);
 }
 
 function makeDraft(ref, mode, target = ref.target, tentative = target.owner !== ref) {
   return {
-    ref, target, mode, pass: ++PASS,
+    ref, mode, pass: ++PASS,
     base: target.committed, baseRev: target.rev,
-    scoped: !isOwnedAnchored(ref) || !!ref.owners?.size,
     tentative, matched: 0, list: null, edits: null,
     used: null, created: null,
     children: null, calls: tentative ? [] : null,
@@ -388,7 +373,6 @@ function makeChannel(builder) {
         if (pending.linked) for (const child of pending.linked) {
           draft.children?.delete(child);
           child.owners?.delete(draft);
-          if (isOwnedAnchored(child) && !child.owners?.size && child.draft) child.draft.scoped = false;
         }
         if (pending.claims) for (const claim of pending.claims) {
           if (claim.draft) discardDraft(claim.draft);
@@ -536,15 +520,6 @@ function resolveBody(parentTarget, pending, binding, childRef) {
   return { [STAGED]: true, ref: childRef };
 }
 
-function makeClaim(body, spec) {
-  const claim = Object.assign(body ? makeRef(body, spec) : { inst: null, spec }, {
-    kind: 'instance', staged: UNSET, committed: UNSET,
-    body: null, alive: true, usedHole: false, handle: null, binding: null,
-  });
-  if (body && !body.owner) body.owner = claim;
-  return claim;
-}
-
 function resolveClaim(parentTarget, pending, binding, spec, raw) {
   const draft = pending.draft;
   if ((typeof spec !== 'object' || spec === null) && typeof spec !== 'function')
@@ -560,8 +535,13 @@ function resolveClaim(parentTarget, pending, binding, spec, raw) {
   let claim = cur, borrowed = null;
   if (!reused) {
     borrowed = stageFn && draft.tentative && sameSpec ? cur.body : null;
-    claim = makeClaim(stageFn ? (borrowed ?? makeTarget(parentTarget.proto)) : null, spec);
-    if (claim.inst) (pending.claims ??= []).push(claim);
+    const body = stageFn ? (borrowed ?? makeTarget(parentTarget.proto)) : null;
+    claim = Object.assign(body ? makeRef(body, spec) : { inst: null, spec }, {
+      kind: 'instance', staged: UNSET, committed: UNSET,
+      body: null, alive: true, usedHole: false, handle: null, binding: null,
+    });
+    if (body && !body.owner) body.owner = claim;
+    if (body) (pending.claims ??= []).push(claim);
   }
   if (stageFn) {
     linkChild(pending, claim);
@@ -639,55 +619,23 @@ function noteLeaving(occ, applied) {
   }
 }
 
-function preserveDraft(body, draft) {
-  if (draft.calls) return;
-  draft.calls = [...nextListOf(draft, body.committed)];
-  draft.mode = 'replace';
-  for (const seg of draft.calls) for (const b of seg.bindings) {
-    const entry = draft.edits?.get(b), occ = b.occupant;
-    if (occ?.kind === 'plain' && entry === undefined) (draft.edits ??= new Map()).set(b, occ.prev);
-    else if (entry?.[STAGED] && entry.claim === occ) {
-      const claim = makeClaim(entry.ref && makeTarget(body.proto), occ.spec);
-      if (occ.draft) {
-        if (occ.body) preserveDraft(occ.body, occ.draft);
-        (claim.draft = occ.draft).ref = claim;
-        occ.draft = null;
-      }
-      if (entry.ref) {
-        draft.children?.delete(occ);
-        (draft.children ??= new Set()).add(claim);
-        occ.owners?.delete(draft);
-        claim.owners = new Set([draft]);
-        entry.ref = claim;
-      }
-      entry.claim = claim;
-    }
-  }
-}
-
 function disposeBodies(applied, liveTargets) {
-  const dead = [];
   for (const body of applied.leaving) {
     if (liveTargets.has(body)) continue;
-    dead.push(body);
     debug.enabled && debug.emit({ type: 'dispose', target: body });
     if (body.anchor?.occupant?.body === body) body.anchor.occupant = null;
     body.parent?.children.delete(body);
-    body.anchor = body.parent = null;
-  }
-  for (const body of dead) {
     if (body.owner) releaseOwner(body.owner);
     body.owner = null;
     body.buckets.clear();
     body.children.clear();
+    body.anchor = body.parent = null;
   }
 }
 
 function retireBody(body, target, liveTargets, applied) {
   const bodies = [body];
   for (const body of bodies) {
-    const owner = body.owner;
-    if (owner?.draft && !owner.spec && findAnchoredOwner(owner)) preserveDraft(body, owner.draft);
     applied.leaving.add(body);
     for (const seg of body.committed) target.retired.add(seg);
     for (const seg of body.retired) target.retired.add(seg);
@@ -707,7 +655,7 @@ function retireBody(body, target, liveTargets, applied) {
 
 function replayDraft(node, target, byRef) {
   const orig = node.draft;
-  if (!orig?.calls) return;
+  if (!orig) return;
   const draft = makeDraft(node.ref, orig.mode, target, false);
   draft.pass = orig.pass;
   for (const prev of orig.calls) {
@@ -771,7 +719,7 @@ function planCommit(rootRef) {
         if (draft && draft.mode !== 'amend') {
           keepMark = ++PASS;
           for (const seg of nextListOf(draft, baseTarget.committed)) seg.keepPass = keepMark;
-        } else if (draft?.calls && (draft.target !== baseTarget || draft.baseRev !== baseTarget.rev)) {
+        } else if (draft?.calls && (ref.target !== baseTarget || draft.baseRev !== baseTarget.rev)) {
           // Resolve amended row addresses before their old children can influence Plan.
           overwritten = new Set();
           for (const prev of draft.calls) {
@@ -824,9 +772,9 @@ function planCommit(rootRef) {
           continue plan;
         }
         if (canWin) reservedTargets.add(occBody);
+        if (ref.target !== node.target || (node.draft && node.draft.baseRev !== node.target.rev))
+          replayDraft(node, node.target, byRef);
       }
-      if (node.draft && (node.draft.target !== node.target || node.draft.baseRev !== node.target.rev))
-        replayDraft(node, node.target, byRef);
 
       if (node.entry && ancestors.has(node.target)) throw new Error(CYCLE_ERR);
 
@@ -1062,12 +1010,7 @@ function applyOne(node, byRef, liveTargets, applied) {
     setOccupant(anchor, incoming, parent, liveTargets, applied);
   }
   node.linked = true;
-  const consumed = ref.draft;
-  if (consumed) {
-    dropFrom(consumed.children, 'owners', consumed);
-    consumed.children = null;
-    ref.draft = null;
-  }
+  ref.draft = null;
   for (const child of target.children) if (!liveTargets.has(child) && (!child.anchor || target.retired.has(child.anchor.seg))) {
     retireBody(child, target, liveTargets, applied);
     target.children.delete(child);
