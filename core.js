@@ -833,7 +833,7 @@ function reconcileSegments(target, anchor, draft, oldList, releases) {
   const committed = target.committed, nextList = nextListOf(draft, committed);
   target.committed = nextList;
   if (draft.created) indexCreated(target, draft.created);
-  if (nextList === committed || draft.mode === 'amend') return nextList !== committed;
+  if (nextList === committed || (draft.mode === 'amend' && !oldList)) return nextList !== committed;
   target.dirty = true;
   const mark = ++PASS;
   for (const seg of nextList) seg.keepPass = mark;
