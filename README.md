@@ -181,12 +181,10 @@ template call is being prepared.
 
 ### Commit Failures
 
-Plan rejection consumes no drafts and leaves live output untouched. Apply is not
-rolled back: a throwing target stops, independent sibling captures continue, and
-unreached child captures retain their pending drafts. Targets publish ownership
-before fallible insertions or removals, so a subsequent `commit()` can finish
-placing owned ranges and `reset()` removes partially applied or retiring output.
-Multiple errors in one commit throw an `AggregateError`.
+Plan rejection consumes no drafts and leaves live output untouched. Apply treats
+builder operations as infallible. In Effects, every departing `release()` and
+arriving `commit()` runs even if one throws; multiple errors throw an
+`AggregateError`.
 
 ## Slots And Template Syntax
 

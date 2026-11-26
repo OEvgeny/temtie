@@ -90,7 +90,6 @@ export function commit(inst) {
 
   withCause(ev, () => {
     const plan = planCommit(rootRef);
-    // Protect planned inputs from departing owners without consuming unvisited drafts.
     for (const node of plan.steps) {
       if (node[STAGED]) continue;
       const ref = node.ref;
@@ -101,48 +100,37 @@ export function commit(inst) {
       }
     }
 
-    const applied = { leaving: new Set(), releases: [], commits: [] };
-    const errors = [];
-
+    const releases = [], commits = [], errors = [];
     PHASE = APPLY;
     try {
-      for (const node of plan.steps) {
-        if (node[STAGED]) {
-          const owner = plan.byRef.get(node.ref);
-          if (owner.applied) applied.commits.push({ claim: node.claim, next: node.next, node: owner });
-          continue;
+      tryStep(errors, () => {
+        for (const node of plan.steps)
+          if (!node[STAGED] && node.target.anchor && node.target.anchor !== node.anchor)
+            parkSegs(node.target);
+        for (let i = plan.dying.length - 1; i >= 0; i--) {
+          const segs = plan.dying[i].committed;
+          for (let j = segs.length - 1; j >= 0; j--) evictSeg(segs[j], releases);
+          plan.dying[i].committed = [];
         }
-        if (node.parentNode && !node.parentNode.applied) continue;
-        try {
-          applyOne(node, plan.byRef, plan.liveTargets, applied);
-          node.applied = true;
-        } catch (error) {
-          errors.push(error);
-          if (node.parentNode && !node.target.anchor && node.target.parent)
-            setParent(node.target, node.parentNode.target);
-          if (node.linked && node.children) for (const child of node.children)
-            if (!child.target.anchor && child.target.parent) setParent(child.target, node.target);
+        for (const node of plan.steps) {
+          if (node[STAGED]) commits.push(node);
+          else applyOne(node, plan.byRef, releases, commits);
         }
-      }
-      disposeBodies(applied, plan.liveTargets);
-      for (let i = plan.steps.length - 1; i >= 0; i--) {
-        const node = plan.steps[i];
-        if (!node[STAGED])
-          node.complete = node.applied && (!node.children || node.children.every(child => child.complete));
-      }
-      for (const { claim, next, node } of applied.commits)
-        if (node.complete && claim.alive) claim.staged = next;
+        disposeBodies(plan.dying);
+      });
+      const applyOk = !errors.length;
+      if (applyOk) for (const { claim, next } of commits) if (claim.alive) claim.staged = next;
 
       PHASE = EFFECTS;
-      for (const claim of applied.releases) {
+      for (const claim of releases) {
         const current = claim.committed;
         claim.staged = claim.committed = UNSET;
         debug.enabled && debug.emit({ type: 'end', binding: claim.binding, occupant: claim });
         if (claim.spec.release && current !== UNSET)
           tryStep(errors, () => claim.spec.release(handleOf(claim), current));
       }
-      for (const { claim, next, node } of applied.commits) {
-        if (!node.complete || !claim.alive) continue;
+      if (applyOk) for (const { claim, next } of commits) {
+        if (!claim.alive) continue;
         const prev = claim.committed === UNSET ? undefined : claim.committed;
         tryStep(errors, () => {
           claim.spec.commit?.(handleOf(claim), prev, next);
@@ -188,7 +176,6 @@ function makeTarget(proto, owner = null) {
   const target = {
     proto, owner, occ: null, anchor: null, parent: null, children: new Set(),
     committed: [], buckets: new Map(), rev: 0, dirty: false,
-    retired: new Set(), vacated: new Set(),
   };
   target.occ = { kind: 'body', body: target };
   return target;
@@ -204,12 +191,6 @@ function setTarget(ref, target) {
   if (target) Object.setPrototypeOf(ref.inst, target.proto);
   else Reflect.setPrototypeOf(ref.inst, null); // Revocation cannot depend on an extensible instance.
   ref.target = target;
-}
-
-function setParent(target, parent) {
-  if (target.parent !== parent) target.parent?.children.delete(target);
-  target.parent = parent;
-  parent?.children.add(target);
 }
 
 function detachRef(ref) {
@@ -611,17 +592,15 @@ const nextListOf = (draft, committed) => (draft.mode === 'amend'
   ? (draft.created ? committed.concat(draft.created) : committed)
   : (draft.list ?? (draft.matched === committed.length ? committed : committed.slice(0, draft.matched))));
 
-function noteLeaving(occ, applied) {
-  if (occ.body) applied.leaving.add(occ.body);
-  if (occ.kind === 'instance' && occ.alive) {
+function endClaim(occ, releases) {
+  if (occ?.kind === 'instance' && occ.alive) {
     occ.alive = false;
-    applied.releases.push(occ);
+    releases.push(occ);
   }
 }
 
-function disposeBodies(applied, liveTargets) {
-  for (const body of applied.leaving) {
-    if (liveTargets.has(body)) continue;
+function disposeBodies(dying) {
+  for (const body of dying) {
     debug.enabled && debug.emit({ type: 'dispose', target: body });
     if (body.anchor?.occupant?.body === body) body.anchor.occupant = null;
     body.parent?.children.delete(body);
@@ -630,26 +609,6 @@ function disposeBodies(applied, liveTargets) {
     body.buckets.clear();
     body.children.clear();
     body.anchor = body.parent = null;
-  }
-}
-
-function retireBody(body, target, liveTargets, applied) {
-  const bodies = [body];
-  for (const body of bodies) {
-    applied.leaving.add(body);
-    for (const seg of body.committed) target.retired.add(seg);
-    for (const seg of body.retired) target.retired.add(seg);
-    for (const host of body.vacated) target.vacated.add(host);
-    for (const child of body.children) {
-      if (liveTargets.has(child)) setParent(child, target);
-      else bodies.push(child);
-    }
-    body.committed = [];
-    body.retired.clear();
-    body.vacated.clear();
-    body.children.clear();
-    body.buckets.clear();
-    body.rev++;
   }
 }
 
@@ -728,7 +687,6 @@ function planCommit(rootRef) {
           }
         }
         for (const child of baseTarget.children) {
-          if (!child.anchor || baseTarget.retired.has(child.anchor.seg)) continue;
           const edited = overwritten ? overwritten.has(child.anchor.seg) : draft?.edits?.has(child.anchor);
           if (!draft || ((draft.mode === 'amend' || child.anchor.seg.keepPass === keepMark) && !edited))
             attachRef(child.owner, child.anchor, node);
@@ -742,7 +700,7 @@ function planCommit(rootRef) {
       (queue[k].parentNode.children ??= []).push(queue[k]);
 
     // Pass 1B: top-down target resolution, tentative draft replay on mismatch, and ancestor cycle checks.
-    const liveTargets = new Map(), ancestors = new Set();
+    const liveTargets = new Set(), ancestors = new Set();
     for (let t = rootTarget.parent; t; t = t.parent) ancestors.add(t);
     const steps = [], stack = [rootNode];
     while (stack.length) {
@@ -778,7 +736,7 @@ function planCommit(rootRef) {
 
       if (node.entry && ancestors.has(node.target)) throw new Error(CYCLE_ERR);
 
-      liveTargets.set(node.target, node);
+      liveTargets.add(node.target);
       steps.push(node);
       if (node.children || node.entry?.claim) {
         ancestors.add(node.target);
@@ -786,7 +744,13 @@ function planCommit(rootRef) {
         if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
       }
     }
-    return { steps, byRef, liveTargets };
+    const dying = [];
+    for (const target of liveTargets) for (const child of target.children)
+      if (!liveTargets.has(child)) dying.push(child);
+    for (let i = 0; i < dying.length; i++)
+      for (const child of dying[i].children)
+        if (!liveTargets.has(child)) dying.push(child);
+    return { steps, byRef, dying };
   }
 }
 
@@ -818,39 +782,14 @@ function parkSegs(target) {
   }
 }
 
-function evacuate(body, ownerTarget, liveTargets) {
-  parkSegs(body);
-  const destination = liveTargets.get(body).parentNode;
-  const parent = destination?.linked ? destination.target : ownerTarget;
-  if (body.anchor?.occupant?.body === body) body.anchor.occupant = null;
-  // Keep cleanup ownership reachable until the destination can accept it.
-  body.anchor = null;
-  setParent(body, parent ?? null);
-}
-
-function evictSegs(target, liveTargets, applied) {
-  for (const seg of target.retired) {
-    for (const binding of seg.bindings) {
-      const occ = binding.occupant;
-      if (!occ) continue;
-      if (occ.body && liveTargets.has(occ.body)) evacuate(occ.body, target, liveTargets);
-      else if (occ.body) retireBody(occ.body, target, liveTargets, applied);
-      noteLeaving(occ, applied);
-      binding.occupant = null;
-    }
+function evictSeg(seg, releases) {
+  for (const binding of seg.bindings) {
+    endClaim(binding.occupant, releases);
+    binding.occupant = null;
+    binding.dest.vacate?.(binding);
   }
-  const segs = [...target.retired];
-  for (let i = segs.length - 1; i >= 0; i--) {
-    const seg = segs[i];
-    for (const binding of seg.bindings) binding.dest.vacate?.(binding);
-    if (!seg.parked && seg.builder.parent(seg.start)) seg.builder.remove(seg.start, seg.end);
-    seg.parked = null;
-    target.retired.delete(seg);
-  }
-  for (const host of target.vacated) {
-    if (!host.occupant || host.occupant.body === target) host.dest.vacate?.(host);
-    target.vacated.delete(host);
-  }
+  if (!seg.parked && seg.builder.parent(seg.start)) seg.builder.remove(seg.start, seg.end);
+  seg.parked = null;
 }
 
 function placeChain(target, anchor, list) {
@@ -887,7 +826,7 @@ function deliver(target, anchor) {
   anchor.dest.deliver(anchor);
 }
 
-function vacateBinding(binding, occ, nextKind, ownerTarget, liveTargets, applied, keepBody = null) {
+function vacateBinding(binding, occ, nextKind, releases, keepBody = null) {
   if (occ.kind === 'plain') {
     if (nextKind !== 'plain') {
       occ.prev = UNSET;
@@ -896,32 +835,24 @@ function vacateBinding(binding, occ, nextKind, ownerTarget, liveTargets, applied
     }
     return;
   }
-  noteLeaving(occ, applied);
+  endClaim(occ, releases);
   if (occ.usedHole && nextKind !== 'plain') binding.dest.clear(binding);
-  if (occ.body && occ.body !== keepBody) {
-    if (liveTargets.has(occ.body)) evacuate(occ.body, ownerTarget, liveTargets);
-    else {
-      retireBody(occ.body, ownerTarget, liveTargets, applied);
-      evictSegs(ownerTarget, liveTargets, applied);
-    }
-    binding.dest.vacate?.(binding, nextKind);
-  }
+  if (occ.body && occ.body !== keepBody) binding.dest.vacate?.(binding, nextKind);
   if (binding.occupant === occ) binding.occupant = null;
 }
 
-function setOccupant(binding, next, ownerTarget, liveTargets, applied) {
+function setOccupant(binding, next, releases) {
   const cur = binding.occupant;
   if (cur === next) return cur;
-  if (cur) vacateBinding(binding, cur, next?.kind ?? null, ownerTarget, liveTargets, applied);
+  if (cur) vacateBinding(binding, cur, next?.kind ?? null, releases);
   binding.occupant = next;
   if (next?.kind === 'instance') next.binding = binding;
   debug.enabled && debug.emit({ type: 'claim', binding, occupant: next });
   return next;
 }
 
-function reconcileSegments(target, anchor, draft, liveTargets, applied) {
+function reconcileSegments(target, anchor, draft, releases) {
   const committed = target.committed, nextList = nextListOf(draft, committed);
-  // Publish ownership before any fallible insertion or retirement.
   target.committed = nextList;
   target.rev++;
   if (draft.created) indexCreated(target, draft.created);
@@ -934,9 +865,8 @@ function reconcileSegments(target, anchor, draft, liveTargets, applied) {
     if (seg.keepPass === mark) { seg.oldIndex = order++; continue; }
     debug.enabled && debug.emit({ type: 'drop', target, segment: seg });
     pruneSeg(target, seg);
-    target.retired.add(seg);
+    evictSeg(seg, releases);
   }
-  evictSegs(target, liveTargets, applied);
   if (target.anchor === anchor) {
     const keepMark = markKeepSet(nextList);
     if (keepMark) {
@@ -957,23 +887,21 @@ function indexCreated(target, created) {
   }
 }
 
-function applyEdits(node, byRef, liveTargets, applied) {
-  const ownerTarget = node.target;
+function applyEdits(node, byRef, releases, commits) {
   for (const [binding, entry] of node.draft.edits) {
     if (entry?.[STAGED]) {
       if (entry.ref) {
         const child = byRef.get(entry.ref);
-        if (child.parentNode !== node || child.anchor !== binding)
-          setOccupant(binding, null, ownerTarget, liveTargets, applied);
+        if (child.parentNode !== node || child.anchor !== binding) setOccupant(binding, null, releases);
       } else {
-        setOccupant(binding, entry.claim, ownerTarget, liveTargets, applied);
-        applied.commits.push({ claim: entry.claim, next: entry.next, node });
+        setOccupant(binding, entry.claim, releases);
+        commits.push(entry);
       }
       continue;
     }
     const occ = binding.occupant?.kind === 'plain'
       ? binding.occupant
-      : setOccupant(binding, { kind: 'plain', prev: UNSET }, ownerTarget, liveTargets, applied);
+      : setOccupant(binding, { kind: 'plain', prev: UNSET }, releases);
     if (same(occ.prev, entry)) continue;
     occ.prev = UNSET;
     writeHole(binding, entry);
@@ -981,13 +909,13 @@ function applyEdits(node, byRef, liveTargets, applied) {
   }
 }
 
-function applyOne(node, byRef, liveTargets, applied) {
+function applyOne(node, byRef, releases, commits) {
   const { ref, target, anchor, entry, draft } = node;
   const incoming = entry && (entry.claim ?? target.occ);
   const parent = node.parentNode ? node.parentNode.target : target.parent;
 
   if (incoming && anchor.occupant && anchor.occupant !== incoming)
-    vacateBinding(anchor, anchor.occupant, incoming.kind, parent, liveTargets, applied, target);
+    vacateBinding(anchor, anchor.occupant, incoming.kind, releases, target);
   if (target.owner !== ref) {
     const prevOwner = target.owner;
     setTarget(ref, target);
@@ -999,36 +927,32 @@ function applyOne(node, byRef, liveTargets, applied) {
     setTarget(ref, target);
   }
   const host = target.anchor, stayed = host === anchor;
-  if (!stayed && host) {
-    if (host.occupant?.body === target) host.occupant = null;
-    if (host.dest.vacate) target.vacated.add(host);
+  if (!stayed && host && host.occupant?.body === target) {
+    host.occupant = null;
+    host.dest.vacate?.(host);
   }
   target.anchor = anchor;
-  setParent(target, parent);
+  if (target.parent !== parent) target.parent?.children.delete(target);
+  target.parent = parent;
+  parent?.children.add(target);
   if (incoming) {
     if (incoming.kind === 'instance') incoming.body = target;
-    setOccupant(anchor, incoming, parent, liveTargets, applied);
+    setOccupant(anchor, incoming, releases);
   }
-  node.linked = true;
   ref.draft = null;
-  for (const child of target.children) if (!liveTargets.has(child) && (!child.anchor || target.retired.has(child.anchor.seg))) {
-    retireBody(child, target, liveTargets, applied);
-    target.children.delete(child);
-  }
-  if ((!stayed && host) || target.vacated.size) parkSegs(target);
-  evictSegs(target, liveTargets, applied);
+
   const moving = !stayed || needsPlace(target, anchor);
   const ev = debug.enabled && (draft || moving) && debug.emit({
     type: draft ? 'flush' : 'place', target, pass: draft?.pass ?? 0,
   });
   withCause(ev, () => {
-    const changed = draft && reconcileSegments(target, stayed ? anchor : null, draft, liveTargets, applied);
+    const changed = draft && reconcileSegments(target, stayed ? anchor : null, draft, releases);
     if (changed || moving) placeChain(target, anchor, target.committed);
     if (!draft) {
       if (moving) deliver(target, anchor);
       return;
     }
-    if (draft.edits) applyEdits(node, byRef, liveTargets, applied);
+    if (draft.edits) applyEdits(node, byRef, releases, commits);
     deliver(target, anchor);
   });
 }
