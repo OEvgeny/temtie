@@ -205,8 +205,7 @@ function clearOwners(target) {
 }
 
 function linkChild(draft, pending, child) {
-  if (draft.children?.has(child) || (child.anchor && !child.owners?.size
-    && (child.draft || child.parent !== draft.target))) return;
+  if (draft.children?.has(child) || (child.anchor && !child.owners?.size && child.draft)) return;
   (draft.children ??= new Set()).add(child);
   (child.owners ??= new Set()).add(draft);
   (pending.linked ??= []).push(child);
