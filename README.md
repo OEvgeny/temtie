@@ -214,8 +214,7 @@ A property capture delivers its rendered fragment through the builder's
   the receiver is cleared.
 - **Occupied but empty:** an empty target still delivers an empty fragment;
   the receiver is notified rather than left with its previous contents.
-- **Untouched:** a fresh capture in an occupied slot adopts the existing output.
-  Call `reset(capture)` after slotting it when you mean to render nothing.
+- **Untouched:** a fresh capture with no staged calls delivers an empty fragment.
 
 The nodes remain Temtie-owned: receivers may adopt them, but must not destroy
 nodes that Temtie has moved away. Fragments may contain internal marker nodes;

@@ -8,6 +8,7 @@ const PRIVATE = Symbol('temtie.private');
 const VALUE = Symbol.for('temtie.value');
 const UNSET = Symbol('temtie.unset');
 const STAGED = Symbol('temtie.staged');
+const DEAD = Symbol('temtie.dead');
 const ROOT = 'root';
 const CYCLE_ERR = 'temtie/core: a target cannot be anchored beneath its descendant';
 
@@ -25,23 +26,21 @@ let PHASE = IDLE;
 
 const same = (a, b) => a === b || (a !== a && b !== b);
 const carriesIdentity = (key) => key !== undefined && key !== null && key !== true && key !== false;
-const ownsTarget = (ref) => ref.target?.owner === ref;
-const isOwnedAnchored = (ref) => ownsTarget(ref) && !!ref.target.anchor;
 const coerceChild = (value) => (value == null || value === false ? '' : String(value));
 
 function assertCanStage(op) {
   if (PHASE === APPLY) throw new Error(`temtie/core: cannot ${op} while a commit is applying`);
 }
 
-function assertNotStaging(ref) {
-  if (STAGING.has(ref)) throw new Error('temtie/core: cannot mutate a target while staging its own template');
+function assertNotStaging(target) {
+  if (STAGING.has(target)) throw new Error('temtie/core: cannot mutate a target while staging its own template');
 }
 
-function stageRefOf(inst, via) {
+function stageTargetOf(inst, via) {
   assertCanStage(`${via}()`);
-  const ref = refOf(inst, via);
-  assertNotStaging(ref);
-  return ref;
+  const target = targetOf(inst, via);
+  assertNotStaging(target);
+  return target;
 }
 
 /** @type {Mount} */
@@ -62,18 +61,16 @@ export function mount(container, builders) {
   // a mounted root is a regular target seated in a uniform container host
   const host = { dest: DEST[ROOT], node: container, marker: null, builder: null, occupant: null };
   const target = makeTarget(proto);
-  const ref = makeRef(target);
-  target.owner = ref;
   target.anchor = host;
   host.occupant = target.occ;
 
   debug.enabled && debug.emit({ type: 'mount', target, container, builders: names });
-  return ref.inst;
+  return target.inst;
 }
 
 /** @type {Capture} */
 export function capture() {
-  return makeRef(null).inst;
+  return makeTarget(null).inst;
 }
 
 /** @type {Commit} */
@@ -82,21 +79,21 @@ export function commit(inst) {
     throw new Error('temtie/core: cannot call commit() while staging or applying');
   if (PHASE === EFFECTS)
     throw new Error('temtie/core: cannot call commit() while effects are running');
-  const rootRef = refOf(inst, 'commit');
+  const root = targetOf(inst, 'commit');
   const ev = debug.enabled && debug.emit({
-    type: 'commit', target: rootRef.target, pass: rootRef.draft?.pass ?? 0,
+    type: 'commit', target: root, pass: root.draft?.pass ?? 0,
     stack: debug.stacks ? new Error('commit') : undefined,
   });
 
   withCause(ev, () => {
-    const plan = planCommit(rootRef);
+    const plan = planCommit(root);
     for (const node of plan.steps) {
       if (node[STAGED]) continue;
-      const ref = node.ref;
-      clearOwners(ref);
-      if (ref.draft) {
-        dropFrom(ref.draft.children, 'owners', ref.draft);
-        ref.draft.children = null;
+      const target = node.target;
+      clearOwners(target);
+      if (target.draft) {
+        dropFrom(target.draft.children, 'owners', target.draft);
+        target.draft.children = null;
       }
     }
 
@@ -107,14 +104,16 @@ export function commit(inst) {
         for (const node of plan.steps)
           if (!node[STAGED] && node.target.anchor && node.target.anchor !== node.anchor)
             parkSegs(node.target);
+        claimSegments(plan.steps, plan.byTarget, plan.dyingSet);
         for (let i = plan.dying.length - 1; i >= 0; i--) {
-          const segs = plan.dying[i].committed;
-          for (let j = segs.length - 1; j >= 0; j--) evictSeg(segs[j], releases);
-          plan.dying[i].committed = [];
+          const body = plan.dying[i], segs = body.committed;
+          for (let j = segs.length - 1; j >= 0; j--)
+            if (segs[j].owner === body) evictSeg(segs[j], releases);
+          body.committed = [];
         }
         for (const node of plan.steps) {
           if (node[STAGED]) commits.push(node);
-          else applyOne(node, plan.byRef, releases, commits);
+          else applyOne(node, plan.byTarget, releases, commits);
         }
         disposeBodies(plan.dying);
       });
@@ -123,21 +122,21 @@ export function commit(inst) {
 
       PHASE = EFFECTS;
       for (const claim of releases) {
-        const current = claim.committed;
-        claim.staged = claim.committed = UNSET;
+        const current = claim.value;
+        claim.staged = claim.value = UNSET;
         debug.enabled && debug.emit({ type: 'end', binding: claim.binding, occupant: claim });
         if (claim.spec.release && current !== UNSET)
           tryStep(errors, () => claim.spec.release(handleOf(claim), current));
       }
       if (applyOk) for (const { claim, next } of commits) {
         if (!claim.alive) continue;
-        const prev = claim.committed === UNSET ? undefined : claim.committed;
+        const prev = claim.value === UNSET ? undefined : claim.value;
         tryStep(errors, () => {
           claim.spec.commit?.(handleOf(claim), prev, next);
-          claim.committed = next;
+          claim.value = next;
         });
       }
-      if (!errors.length) debug.enabled && ev && debug.emit({ type: 'settled', target: rootRef.target });
+      if (!errors.length) debug.enabled && ev && debug.emit({ type: 'settled', target: root });
       if (errors.length === 1) throw errors[0];
       if (errors.length > 1) throw new AggregateError(errors, 'temtie/core: multiple errors during cleanup');
     } finally {
@@ -148,122 +147,110 @@ export function commit(inst) {
 
 /** @type {Discard} */
 export function discard(inst) {
-  const ref = stageRefOf(inst, 'discard');
-  if (!ref.draft) return;
-  discardDraft(ref.draft);
-  debug.enabled && debug.emit({ type: 'call', target: ref.target, pass: ++PASS, via: 'discard' });
+  const target = stageTargetOf(inst, 'discard');
+  if (!target.draft) return;
+  discardDraft(target.draft);
+  debug.enabled && debug.emit({ type: 'call', target, pass: ++PASS, via: 'discard' });
 }
 
 /** @type {Reset} */
 export function reset(inst) {
-  const ref = stageRefOf(inst, 'reset');
-  if (ref.target) beginDraft(ref, 'replace', 'reset');
+  const target = stageTargetOf(inst, 'reset');
+  if (target.proto) beginDraft(target, 'replace', 'reset');
 }
 
 /** @type {Amend} */
 export function amend(inst) {
-  const ref = stageRefOf(inst, 'amend');
-  if (ref.target) beginDraft(ref, 'amend', 'amend');
+  const target = stageTargetOf(inst, 'amend');
+  if (target.proto) beginDraft(target, 'amend', 'amend');
 }
 
-function makeRef(target, spec = null) {
-  const ref = { inst: Object.create(target ? target.proto : null), target, draft: null, owners: null, spec };
-  Object.defineProperty(ref.inst, PRIVATE, { value: ref });
-  return ref;
-}
-
-function makeTarget(proto, owner = null) {
+function makeTarget(proto, spec = null) {
   const target = {
-    proto, owner, occ: null, anchor: null, parent: null, children: new Set(),
-    committed: [], buckets: new Map(), rev: 0, dirty: false,
+    inst: Object.create(proto), proto, spec,
+    occ: null, anchor: null, parent: null, children: new Set(),
+    committed: [], buckets: new Map(), dirty: false,
+    draft: null, owners: null, borrowFrom: null,
   };
+  Object.defineProperty(target.inst, PRIVATE, { value: target });
   target.occ = { kind: 'body', body: target };
   return target;
 }
 
-function refOf(inst, name) {
-  const ref = inst?.[PRIVATE];
-  if (!ref) throw new TypeError(`temtie/core: ${name}() expects a target from mount() or capture()`);
-  return ref;
+function targetOf(inst, name) {
+  const target = inst?.[PRIVATE];
+  if (!target) throw new TypeError(`temtie/core: ${name}() expects a target from mount() or capture()`);
+  return target;
 }
 
-function setTarget(ref, target) {
-  if (target) Object.setPrototypeOf(ref.inst, target.proto);
-  else Reflect.setPrototypeOf(ref.inst, null); // Revocation cannot depend on an extensible instance.
-  ref.target = target;
+function setProto(target, proto) {
+  if (proto) Object.setPrototypeOf(target.inst, proto);
+  else Reflect.setPrototypeOf(target.inst, null); // Revocation cannot depend on an extensible instance.
+  target.proto = proto;
 }
 
-function detachRef(ref) {
-  if (!ref.target || isOwnedAnchored(ref)) return;
-  if (ownsTarget(ref)) ref.target.owner = null;
-  setTarget(ref, null);
+function detachTarget(target) {
+  if (target.anchor || !target.proto) return;
+  target.borrowFrom = null;
+  setProto(target, null);
 }
 
 const dropFrom = (set, key, self) => {
   if (set) for (const x of set) x[key]?.delete(self);
 };
 
-function clearOwners(ref) {
-  dropFrom(ref.owners, 'children', ref);
-  ref.owners = null;
+function clearOwners(target) {
+  dropFrom(target.owners, 'children', target);
+  target.owners = null;
 }
 
-function releaseOwner(ref) {
-  if (ref.draft) discardDraft(ref.draft);
-  clearOwners(ref);
-  setTarget(ref, null);
-}
-
-function linkChild(pending, childRef) {
-  const draft = pending.draft;
-  if (draft.children?.has(childRef) || (isOwnedAnchored(childRef) && !childRef.owners?.size
-    && (childRef.draft || childRef.target.parent !== draft.ref.target))) return;
-  (draft.children ??= new Set()).add(childRef);
-  (childRef.owners ??= new Set()).add(draft);
-  (pending.linked ??= []).push(childRef);
+function linkChild(draft, pending, child) {
+  if (draft.children?.has(child) || (child.anchor && !child.owners?.size
+    && (child.draft || child.parent !== draft.target))) return;
+  (draft.children ??= new Set()).add(child);
+  (child.owners ??= new Set()).add(draft);
+  (pending.linked ??= []).push(child);
 }
 
 function discardDraft(rootDraft) {
-  const dead = new Set([rootDraft]), refs = new Set([rootDraft.ref]);
+  const dead = new Set([rootDraft]), targets = new Set([rootDraft.target]);
   for (const draft of dead) {
     if (!draft.children) continue;
     for (const child of draft.children) {
-      refs.add(child);
+      targets.add(child);
       if (child.draft) dead.add(child.draft);
     }
   }
   const keep = new Set();
-  for (const ref of refs)
-    if (ref.owners) for (const parent of ref.owners) if (!dead.has(parent)) { keep.add(ref); break; }
+  for (const target of targets)
+    if (target.owners) for (const parent of target.owners) if (!dead.has(parent)) { keep.add(target); break; }
   // External owners retain reachable work, but not the explicitly discarded pass.
-  for (const ref of keep) {
-    const draft = ref.draft;
+  for (const target of keep) {
+    const draft = target.draft;
     if (!draft || draft === rootDraft || !dead.delete(draft)) continue;
     if (draft.children) for (const child of draft.children) keep.add(child);
   }
   for (const d of dead) {
-    if (d.ref.draft === d) d.ref.draft = null;
+    if (d.target.draft === d) d.target.draft = null;
     dropFrom(d.children, 'owners', d);
     d.children = null;
   }
-  for (const ref of refs) if (!ref.owners?.size && !ref.draft) detachRef(ref);
+  for (const target of targets) if (!target.owners?.size && !target.draft) detachTarget(target);
 }
 
-function makeDraft(ref, mode, target = ref.target, tentative = target.owner !== ref) {
+function makeDraft(target, mode) {
   return {
-    ref, mode, pass: ++PASS,
-    base: target.committed, baseRev: target.rev,
-    tentative, matched: 0, list: null, edits: null,
-    used: null, created: null,
-    children: null, calls: tentative ? [] : null,
+    target, mode, pass: ++PASS,
+    base: target.committed, matched: 0, list: null, edits: null,
+    used: null, created: null, children: null,
   };
 }
 
-function beginDraft(ref, mode, via) {
-  const prev = ref.draft;
-  const draft = ref.draft = makeDraft(ref, mode);
+function beginDraft(target, mode, via) {
+  const prev = target.draft;
+  const draft = target.draft = makeDraft(target, mode);
   if (prev) discardDraft(prev);
-  debug.enabled && debug.emit({ type: 'call', target: ref.target, pass: draft.pass, via });
+  debug.enabled && debug.emit({ type: 'call', target, pass: draft.pass, via });
   return draft;
 }
 
@@ -290,27 +277,6 @@ function compile(builder, strings, target, pass) {
   return site;
 }
 
-function recordSegment(target, draft, site, keyed, key, prepare) {
-  const cursor = draft.used?.get(site) ?? { index: 0, keys: null };
-  if (keyed && cursor.keys?.has(key)) throw new Error('temtie/core: duplicate key in one pass');
-  const slotKey = keyed ? key : cursor.index;
-  const previous = target.buckets.get(site)?.[+keyed].get(slotKey);
-  const seg = previous ?? makeSegment(site, keyed, slotKey);
-  const edits = prepare(seg, !previous);
-
-  // Publication runs no callbacks or medium operations.
-  (draft.used ??= new Map()).set(site, cursor);
-  if (keyed) (cursor.keys ??= new Set()).add(key);
-  else cursor.index++;
-  if (!previous) (draft.created ??= []).push(seg);
-  appendSegment(draft, seg);
-  if (edits) {
-    if (!draft.edits) draft.edits = edits;
-    else for (const [binding, entry] of edits) draft.edits.set(binding, entry);
-  }
-  if (draft.calls) draft.calls.push(seg);
-}
-
 function appendSegment(draft, seg) {
   if (draft.mode === 'amend') return;
   if (draft.list === null && draft.matched < draft.base.length && draft.base[draft.matched] === seg) {
@@ -323,33 +289,69 @@ function appendSegment(draft, seg) {
 function makeChannel(builder) {
   return function channel(strings, ...values) {
     assertCanStage('stage templates');
-    const ref = this[PRIVATE];
-    assertNotStaging(ref);
-    const target = ref.target;
-    if (!target) throw new Error('temtie/core: cannot stage into a detached capture');
-    const previous = ref.draft, draft = previous ?? makeDraft(ref, 'replace');
-    const pending = { draft, linked: null, claims: null, attached: null };
-    let accepted = false;
-    STAGING.add(ref);
+    const target = this[PRIVATE];
+    assertNotStaging(target);
+    if (!target.proto) throw new Error('temtie/core: cannot stage into a detached capture');
+    const previous = target.draft, draft = previous ?? makeDraft(target, 'replace');
+    let pending = null, ev = null, prevCause = 0, accepted = false;
+    STAGING.add(target);
     try {
       if (!previous) debug.enabled && debug.emit({ type: 'call', target, pass: draft.pass, via: 'render' });
       const site = compile(builder, strings, target, draft.pass), template = site.template,
-        key = template.keySlot >= 0 ? values[template.keySlot] : undefined;
-      recordSegment(target, draft, site, carriesIdentity(key), key, (seg, fresh) => {
-        const ev = debug.enabled && debug.emit({
-          type: 'stage', target, pass: draft.pass, segment: seg, template, fresh,
-          key, stack: debug.stacks ? new Error('stage') : undefined,
-        });
-        const edits = withCause(ev, () => resolveSegment(target, pending, seg, values));
-        if (ref.target !== target || ref.draft !== previous)
-          throw new Error('temtie/core: the recording target was abandoned while staging');
-        return edits;
+        key = template.keySlot >= 0 ? values[template.keySlot] : undefined,
+        keyed = carriesIdentity(key);
+      const cursor = draft.used?.get(site) ?? { index: 0, keys: null };
+      if (keyed && cursor.keys?.has(key)) throw new Error('temtie/core: duplicate key in one pass');
+      const slotKey = keyed ? key : cursor.index;
+      const owned = target.buckets.get(site)?.[+keyed].get(slotKey);
+      const seg = owned ?? target.borrowFrom?.buckets.get(site)?.[+keyed].get(slotKey) ?? makeSegment(site, keyed, slotKey);
+      ev = debug.enabled && debug.emit({
+        type: 'stage', target, pass: draft.pass, segment: seg, template, fresh: seg.owner === null,
+        key, stack: debug.stacks ? new Error('stage') : undefined,
       });
-      ref.draft = draft;
+      if (ev) { prevCause = debug.cause; debug.cause = ev.seq; }
+
+      let edits = null;
+      for (const binding of seg.bindings) {
+        const raw = values[binding.slot];
+        if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
+          const spec = raw[VALUE];
+          if (spec !== undefined) {
+            pending ??= { linked: null, claims: null, attached: null };
+            (edits ??= []).push(binding, resolveClaim(target, draft, pending, binding, !!owned, spec, raw));
+            continue;
+          }
+          const child = raw[PRIVATE];
+          if (child) {
+            pending ??= { linked: null, claims: null, attached: null };
+            (edits ??= []).push(binding, resolveBody(target, draft, pending, binding, child));
+            continue;
+          }
+        }
+        const val = binding.dest.kind === HOLE.CHILD ? coerceChild(raw) : raw;
+        const occ = binding.occupant;
+        if (owned && occ?.kind === 'plain' && same(occ.prev, val)) continue;
+        (edits ??= []).push(binding, val);
+      }
+      if (!target.proto || target.draft !== previous)
+        throw new Error('temtie/core: the recording target was abandoned while staging');
+
+      // Publication runs no callbacks or medium operations.
+      (draft.used ??= new Map()).set(site, cursor);
+      if (keyed) (cursor.keys ??= new Set()).add(key);
+      else cursor.index++;
+      if (!owned) (draft.created ??= []).push(seg);
+      appendSegment(draft, seg);
+      if (edits) {
+        const map = draft.edits ??= new Map();
+        for (let i = 0; i < edits.length; i += 2) map.set(edits[i], edits[i + 1]);
+      }
+      target.draft = draft;
       accepted = true;
     } finally {
-      STAGING.delete(ref);
-      if (!accepted) {
+      if (ev) debug.cause = prevCause;
+      STAGING.delete(target);
+      if (!accepted && pending) {
         // Abandon only this construction, not successful calls on existing targets.
         if (pending.linked) for (const child of pending.linked) {
           draft.children?.delete(child);
@@ -357,10 +359,13 @@ function makeChannel(builder) {
         }
         if (pending.claims) for (const claim of pending.claims) {
           if (claim.draft) discardDraft(claim.draft);
-          detachRef(claim);
+          detachTarget(claim);
         }
-        if (pending.attached) for (const child of pending.attached)
-          if (!child.owners?.size && !child.draft) detachRef(child);
+        if (pending.attached) for (let i = pending.attached.length - 1; i >= 0; i--) {
+          const [child, prevBorrow] = pending.attached[i];
+          if (!child.owners?.size && !child.draft) detachTarget(child);
+          else if (!child.anchor && !child.draft) child.borrowFrom = prevBorrow;
+        }
       }
     }
   };
@@ -371,7 +376,7 @@ function makeSegment(site, keyed, key) {
     builder = template.builder,
     { content, start, end, nodes } = template.instantiate(),
     seg = {
-      site, template, builder, keyed, key,
+      site, template, builder, keyed, key, owner: null,
       start, end, bindings: null, parked: content,
       keepPass: 0, oldIndex: -1,
     };
@@ -460,49 +465,31 @@ const DEST = {
   },
 };
 
-function resolveSegment(target, pending, seg, values) {
-  let edits = null;
-  const setSlot = (binding, entry) => (edits ??= new Map()).set(binding, entry);
-
-  for (const binding of seg.bindings) {
-    const raw = values[binding.slot];
-    if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
-      const spec = raw[VALUE];
-      if (spec !== undefined) {
-        setSlot(binding, resolveClaim(target, pending, binding, spec, raw));
-        continue;
-      }
-      const child = raw[PRIVATE];
-      if (child) {
-        setSlot(binding, resolveBody(target, pending, binding, child));
-        continue;
-      }
-    }
-    const val = binding.dest.kind === HOLE.CHILD ? coerceChild(raw) : raw;
-    const occ = binding.occupant;
-    if (!pending.draft.tentative && occ?.kind === 'plain' && same(occ.prev, val)) continue;
-    setSlot(binding, val);
-  }
-  return edits;
-}
-
-function resolveBody(parentTarget, pending, binding, childRef) {
+function resolveBody(parent, draft, pending, binding, child) {
   if (!binding.dest.container)
     throw new Error('temtie/core: a spread hole cannot host a target');
-  if (childRef.spec)
+  if (child.spec)
     throw new Error('temtie/core: a contract target cannot be moved to another hole');
 
-  if (!childRef.target) {
-    const occ = binding.occupant;
-    (pending.attached ??= []).push(childRef);
-    setTarget(childRef, occ?.kind === 'body' ? occ.body : makeTarget(parentTarget.proto, childRef));
+  if (!child.anchor) {
+    const prevBorrow = child.borrowFrom;
+    if (!child.proto) {
+      setProto(child, parent.proto);
+      (pending.attached ??= []).push([child, prevBorrow]);
+    }
+    if (!child.draft) {
+      const nextBorrow = binding.occupant?.kind === 'body' ? binding.occupant.body : null;
+      if (child.borrowFrom !== nextBorrow) {
+        (pending.attached ??= []).push([child, prevBorrow]);
+        child.borrowFrom = nextBorrow;
+      }
+    }
   }
-  linkChild(pending, childRef);
-  return { [STAGED]: true, ref: childRef };
+  linkChild(draft, pending, child);
+  return { [STAGED]: true, ref: child };
 }
 
-function resolveClaim(parentTarget, pending, binding, spec, raw) {
-  const draft = pending.draft;
+function resolveClaim(parent, draft, pending, binding, owned, spec, raw) {
   if ((typeof spec !== 'object' || spec === null) && typeof spec !== 'function')
     throw new TypeError('temtie/core: contract value requires a descriptor or function under Symbol.for("temtie.value")');
   if (!binding.dest.container)
@@ -510,24 +497,24 @@ function resolveClaim(parentTarget, pending, binding, spec, raw) {
 
   const cur = binding.occupant,
     sameSpec = cur?.kind === 'instance' && cur.spec === spec && cur.alive,
-    reused = !draft.tentative && sameSpec,
+    reused = owned && sameSpec,
     stageFn = typeof spec === 'function' ? spec : spec.stage;
 
-  let claim = cur, borrowed = null;
+  let claim = cur;
   if (!reused) {
-    borrowed = stageFn && draft.tentative && sameSpec ? cur.body : null;
-    const body = stageFn ? (borrowed ?? makeTarget(parentTarget.proto)) : null;
-    claim = Object.assign(body ? makeRef(body, spec) : { inst: null, spec }, {
-      kind: 'instance', staged: UNSET, committed: UNSET,
+    claim = Object.assign(stageFn ? makeTarget(parent.proto, spec) : { inst: null, spec }, {
+      kind: 'instance', staged: UNSET, value: UNSET,
       body: null, alive: true, usedHole: false, handle: null, binding: null,
     });
-    if (body && !body.owner) body.owner = claim;
-    if (body) (pending.claims ??= []).push(claim);
+    if (stageFn) {
+      claim.body = claim;
+      if (sameSpec && cur.body) claim.borrowFrom = cur.body;
+      (pending.claims ??= []).push(claim);
+    }
   }
   if (stageFn) {
-    linkChild(pending, claim);
+    linkChild(draft, pending, claim);
     stageFn(claim.inst, reused && claim.staged !== UNSET ? claim.staged : undefined, raw);
-    if (borrowed && !claim.draft) claim.draft = makeDraft(claim, 'replace');
   }
   return { [STAGED]: true, ref: stageFn ? claim : null, claim, next: raw };
 }
@@ -604,153 +591,143 @@ function disposeBodies(dying) {
     debug.enabled && debug.emit({ type: 'dispose', target: body });
     if (body.anchor?.occupant?.body === body) body.anchor.occupant = null;
     body.parent?.children.delete(body);
-    if (body.owner) releaseOwner(body.owner);
-    body.owner = null;
+    if (body.draft) discardDraft(body.draft);
+    clearOwners(body);
     body.buckets.clear();
     body.children.clear();
-    body.anchor = body.parent = null;
+    body.anchor = body.parent = body.borrowFrom = null;
+    setProto(body, null);
   }
 }
 
-function replayDraft(node, target, byRef) {
-  const orig = node.draft;
-  if (!orig) return;
-  const draft = makeDraft(node.ref, orig.mode, target, false);
-  draft.pass = orig.pass;
-  for (const prev of orig.calls) {
-    recordSegment(target, draft, prev.site, prev.keyed, prev.key, (seg) => {
-      const edits = new Map();
-      for (let i = 0; i < seg.bindings.length; i++) {
-        const old = prev.bindings[i], binding = seg.bindings[i], entry = orig.edits?.get(old);
-        edits.set(binding, entry);
-        const child = entry?.[STAGED] && entry.ref && byRef.get(entry.ref);
-        if (child?.entry && child.parentNode === node && child.anchor === old) child.anchor = binding;
-      }
-      return edits;
-    });
-  }
-  node.draft = draft;
-}
-
-// Pass 1 (DOM-free, non-mutating on existing state): resolve winners, tentative replays, and cycles.
-function planCommit(rootRef) {
-  if (!isOwnedAnchored(rootRef))
+// Pass 1 (DOM-free, non-mutating on existing state): resolve placements, cycles, and dying bodies.
+function planCommit(root) {
+  if (!root.anchor)
     throw new Error('temtie/core: cannot commit an unanchored capture');
-  const rootTarget = rootRef.target;
 
-  const makeNode = (ref, anchor, parentNode, entry = null) => ({
-    ref, target: null, anchor, parentNode, entry, draft: ref.draft, children: null,
+  const makeNode = (target, anchor, parentNode, entry = null) => ({
+    target, anchor, parentNode, entry, draft: target.draft, children: null, oldList: null,
   });
 
-  const seeded = new Map(); // tentative ref → won target whose surviving children must join Pass 1A
-  const blocked = new Set();
+  // Pass 1A: walk planned targets (last-hole-wins per target) and keep untouched committed children.
+  const rootNode = makeNode(root, root.anchor, null);
+  const byTarget = new Map([[root, rootNode]]);
+  const queue = [rootNode];
 
-  plan: for (;;) {
-    // Pass 1A: walk planned refs (last-hole-wins per ref) and record committed targets claimed by their owner.
-    const rootNode = makeNode(rootRef, rootTarget.anchor, null);
-    const byRef = new Map([[rootRef, rootNode]]);
-    const queue = [rootNode];
-    const reservedTargets = new Set(blocked);
+  const attach = (child, anchor, parentNode, entry = null) => {
+    let node = byTarget.get(child);
+    if (node) {
+      if (!entry) return;
+      for (let p = parentNode; p; p = p.parentNode)
+        if (p === node) throw new Error(CYCLE_ERR);
+      node.anchor = anchor;
+      node.parentNode = parentNode;
+      node.entry = entry;
+      return;
+    }
+    node = makeNode(child, anchor, parentNode, entry);
+    byTarget.set(child, node);
+    queue.push(node);
+  };
 
-    const attachRef = (ref, anchor, parentNode, entry) => {
-      let childNode = byRef.get(ref);
-      if (childNode) {
-        if (!entry) return;
-        for (let p = parentNode; p; p = p.parentNode)
-          if (p === childNode) throw new Error(CYCLE_ERR);
-        childNode.anchor = anchor;
-        childNode.parentNode = parentNode;
-        childNode.entry = entry;
-        return;
+  for (let i = 0; i < queue.length; i++) {
+    const node = queue[i], { target, draft } = node;
+    if (target.children.size) {
+      let keepMark = 0;
+      if (draft && draft.mode !== 'amend') {
+        keepMark = ++PASS;
+        for (const seg of nextListOf(draft, target.committed)) seg.keepPass = keepMark;
       }
-      childNode = makeNode(ref, anchor, parentNode, entry);
-      byRef.set(ref, childNode);
-      queue.push(childNode);
-    };
+      for (const child of target.children) {
+        if (!draft || ((draft.mode === 'amend' || child.anchor.seg.keepPass === keepMark) && !draft.edits?.has(child.anchor)))
+          attach(child, child.anchor, node);
+      }
+    }
+    if (draft?.edits) for (const [binding, entry] of draft.edits)
+      if (entry?.[STAGED] && entry.ref) attach(entry.ref, binding, node, entry);
+  }
 
-    for (let i = 0; i < queue.length; i++) {
-      const node = queue[i], { ref, draft } = node;
-      const owned = ownsTarget(ref) ? ref.target : null;
-      if (owned) reservedTargets.add(owned);
-      const baseTarget = owned ?? seeded.get(ref);
-      if (baseTarget?.children.size) {
-        let keepMark = 0, overwritten = null;
-        if (draft && draft.mode !== 'amend') {
-          keepMark = ++PASS;
-          for (const seg of nextListOf(draft, baseTarget.committed)) seg.keepPass = keepMark;
-        } else if (draft?.calls && (ref.target !== baseTarget || draft.baseRev !== baseTarget.rev)) {
-          // Resolve amended row addresses before their old children can influence Plan.
-          overwritten = new Set();
-          for (const prev of draft.calls) {
-            const seg = baseTarget.buckets.get(prev.site)?.[+prev.keyed].get(prev.key);
-            if (seg) overwritten.add(seg);
+  for (let k = 1; k < queue.length; k++)
+    (queue[k].parentNode.children ??= []).push(queue[k]);
+
+  // Pass 1B: top-down order, ancestor cycle checks, and post-order contract commits.
+  const ancestors = new Set();
+  for (let t = root.parent; t; t = t.parent) ancestors.add(t);
+  const steps = [], stack = [rootNode];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.leave) {
+      ancestors.delete(node.leave.target);
+      if (node.leave.entry?.claim) steps.push(node.leave.entry);
+      continue;
+    }
+    if (node.entry && ancestors.has(node.target)) throw new Error(CYCLE_ERR);
+    steps.push(node);
+    if (node.children || node.entry?.claim) {
+      ancestors.add(node.target);
+      stack.push({ leave: node });
+      if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+
+  const dying = [], dyingSet = new Set();
+  for (const target of byTarget.keys()) for (const child of target.children)
+    if (!byTarget.has(child)) { dying.push(child); dyingSet.add(child); }
+  for (let i = 0; i < dying.length; i++)
+    for (const child of dying[i].children)
+      if (!byTarget.has(child)) { dying.push(child); dyingSet.add(child); }
+
+  return { steps, byTarget, dying, dyingSet };
+}
+
+function claimSegments(steps, byTarget, dyingSet) {
+  for (const node of steps) {
+    if (node[STAGED] || !node.draft?.created) continue;
+    const { target, anchor, draft } = node, created = draft.created;
+    const occ = anchor.occupant, destBody = (occ?.spec ?? null) === target.spec ? occ?.body : null;
+    const destDying = destBody && dyingSet.has(destBody) ? destBody : null;
+    if (destDying && !anchor.dest.vacate) node.oldList = destDying.committed;
+    let remapped = null;
+
+    for (let i = 0; i < created.length; i++) {
+      const seg = created[i];
+      let picked = null;
+      if (destDying && seg.owner !== destDying) {
+        const cand = destDying.buckets.get(seg.site)?.[+seg.keyed].get(seg.key);
+        if (cand && cand.owner === destDying) picked = cand;
+      }
+      if (!picked) {
+        picked = seg.owner === null || dyingSet.has(seg.owner)
+          ? seg : makeSegment(seg.site, seg.keyed, seg.key);
+      }
+      const prevOwner = picked.owner;
+      picked.owner = target;
+      if (prevOwner && (prevOwner.anchor !== anchor || anchor.dest.vacate)) {
+        if (!picked.parked && picked.builder.parent(picked.start))
+          picked.parked = picked.builder.extract(picked.start, picked.end);
+      }
+      if (picked !== seg) {
+        created[i] = picked;
+        (remapped ??= new Map()).set(seg, picked);
+        if (draft.edits) {
+          for (let j = 0; j < seg.bindings.length; j++) {
+            const oldB = seg.bindings[j], newB = picked.bindings[j];
+            if (!draft.edits.has(oldB)) continue;
+            const entry = draft.edits.get(oldB);
+            draft.edits.delete(oldB);
+            draft.edits.set(newB, entry);
+            const child = entry?.[STAGED] && entry.ref && byTarget.get(entry.ref);
+            if (child?.entry === entry) child.anchor = newB;
           }
         }
-        for (const child of baseTarget.children) {
-          const edited = overwritten ? overwritten.has(child.anchor.seg) : draft?.edits?.has(child.anchor);
-          if (!draft || ((draft.mode === 'amend' || child.anchor.seg.keepPass === keepMark) && !edited))
-            attachRef(child.owner, child.anchor, node);
-        }
-      }
-      if (draft?.edits) for (const [binding, entry] of draft.edits)
-        if (entry?.[STAGED] && entry.ref) attachRef(entry.ref, binding, node, entry);
-    }
-
-    for (let k = 1; k < queue.length; k++)
-      (queue[k].parentNode.children ??= []).push(queue[k]);
-
-    // Pass 1B: top-down target resolution, tentative draft replay on mismatch, and ancestor cycle checks.
-    const liveTargets = new Set(), ancestors = new Set();
-    for (let t = rootTarget.parent; t; t = t.parent) ancestors.add(t);
-    const steps = [], stack = [rootNode];
-    while (stack.length) {
-      const node = stack.pop();
-      if (node.leave) {
-        ancestors.delete(node.leave.target);
-        if (node.leave.entry?.claim) steps.push(node.leave.entry);
-        continue;
-      }
-      const { ref, anchor } = node;
-
-      if (ownsTarget(ref)) {
-        node.target = ref.target;
-      } else {
-        const occ = anchor.occupant;
-        const occBody = (occ?.spec ?? null) === ref.spec ? occ?.body : null;
-        const canWin = occBody && !reservedTargets.has(occBody);
-        if (canWin && occBody.children.size && (!node.draft || node.draft.mode === 'amend') && seeded.get(ref) !== occBody) {
-          seeded.set(ref, occBody);
-          continue plan;
-        }
-        const parentTarget = node.parentNode?.target ?? rootTarget.parent;
-        node.target = canWin ? occBody : makeTarget(parentTarget.proto);
-        if (seeded.has(ref) && node.target !== seeded.get(ref)) {
-          blocked.add(seeded.get(ref));
-          seeded.delete(ref);
-          continue plan;
-        }
-        if (canWin) reservedTargets.add(occBody);
-        if (ref.target !== node.target || (node.draft && node.draft.baseRev !== node.target.rev))
-          replayDraft(node, node.target, byRef);
-      }
-
-      if (node.entry && ancestors.has(node.target)) throw new Error(CYCLE_ERR);
-
-      liveTargets.add(node.target);
-      steps.push(node);
-      if (node.children || node.entry?.claim) {
-        ancestors.add(node.target);
-        stack.push({ leave: node });
-        if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
       }
     }
-    const dying = [];
-    for (const target of liveTargets) for (const child of target.children)
-      if (!liveTargets.has(child)) dying.push(child);
-    for (let i = 0; i < dying.length; i++)
-      for (const child of dying[i].children)
-        if (!liveTargets.has(child)) dying.push(child);
-    return { steps, byRef, dying };
+    if (remapped && draft.list) {
+      for (let i = 0; i < draft.list.length; i++) {
+        const next = remapped.get(draft.list[i]);
+        if (next) draft.list[i] = next;
+      }
+    }
   }
 }
 
@@ -783,6 +760,7 @@ function parkSegs(target) {
 }
 
 function evictSeg(seg, releases) {
+  seg.owner = DEAD;
   for (const binding of seg.bindings) {
     endClaim(binding.occupant, releases);
     binding.occupant = null;
@@ -826,7 +804,7 @@ function deliver(target, anchor) {
   anchor.dest.deliver(anchor);
 }
 
-function vacateBinding(binding, occ, nextKind, releases, keepBody = null) {
+function vacateBinding(binding, occ, nextKind, releases) {
   if (occ.kind === 'plain') {
     if (nextKind !== 'plain') {
       occ.prev = UNSET;
@@ -837,7 +815,7 @@ function vacateBinding(binding, occ, nextKind, releases, keepBody = null) {
   }
   endClaim(occ, releases);
   if (occ.usedHole && nextKind !== 'plain') binding.dest.clear(binding);
-  if (occ.body && occ.body !== keepBody) binding.dest.vacate?.(binding, nextKind);
+  if (occ.body) binding.dest.vacate?.(binding, nextKind);
   if (binding.occupant === occ) binding.occupant = null;
 }
 
@@ -851,10 +829,9 @@ function setOccupant(binding, next, releases) {
   return next;
 }
 
-function reconcileSegments(target, anchor, draft, releases) {
+function reconcileSegments(target, anchor, draft, oldList, releases) {
   const committed = target.committed, nextList = nextListOf(draft, committed);
   target.committed = nextList;
-  target.rev++;
   if (draft.created) indexCreated(target, draft.created);
   if (nextList === committed || draft.mode === 'amend') return nextList !== committed;
   target.dirty = true;
@@ -867,7 +844,8 @@ function reconcileSegments(target, anchor, draft, releases) {
     pruneSeg(target, seg);
     evictSeg(seg, releases);
   }
-  if (target.anchor === anchor) {
+  if (oldList) for (const seg of oldList) if (seg.keepPass === mark && seg.owner === target) seg.oldIndex = order++;
+  if (target.anchor === anchor || oldList) {
     const keepMark = markKeepSet(nextList);
     if (keepMark) {
       // extract non-LIS moved segments so inPlace() keeps the LIS untouched
@@ -887,11 +865,11 @@ function indexCreated(target, created) {
   }
 }
 
-function applyEdits(node, byRef, releases, commits) {
+function applyEdits(node, byTarget, releases, commits) {
   for (const [binding, entry] of node.draft.edits) {
     if (entry?.[STAGED]) {
       if (entry.ref) {
-        const child = byRef.get(entry.ref);
+        const child = byTarget.get(entry.ref);
         if (child.parentNode !== node || child.anchor !== binding) setOccupant(binding, null, releases);
       } else {
         setOccupant(binding, entry.claim, releases);
@@ -909,50 +887,39 @@ function applyEdits(node, byRef, releases, commits) {
   }
 }
 
-function applyOne(node, byRef, releases, commits) {
-  const { ref, target, anchor, entry, draft } = node;
+function applyOne(node, byTarget, releases, commits) {
+  const { target, anchor, entry, draft } = node;
   const incoming = entry && (entry.claim ?? target.occ);
   const parent = node.parentNode ? node.parentNode.target : target.parent;
 
   if (incoming && anchor.occupant && anchor.occupant !== incoming)
-    vacateBinding(anchor, anchor.occupant, incoming.kind, releases, target);
-  if (target.owner !== ref) {
-    const prevOwner = target.owner;
-    setTarget(ref, target);
-    target.owner = ref;
-    if (prevOwner) releaseOwner(prevOwner);
-  }
-  if (parent && target.proto !== parent.proto) {
-    target.proto = parent.proto;
-    setTarget(ref, target);
-  }
+    vacateBinding(anchor, anchor.occupant, incoming.kind, releases);
+  if (parent && target.proto !== parent.proto) setProto(target, parent.proto);
   const host = target.anchor, stayed = host === anchor;
   if (!stayed && host && host.occupant?.body === target) {
     host.occupant = null;
     host.dest.vacate?.(host);
   }
   target.anchor = anchor;
+  target.borrowFrom = null;
   if (target.parent !== parent) target.parent?.children.delete(target);
   target.parent = parent;
   parent?.children.add(target);
-  if (incoming) {
-    if (incoming.kind === 'instance') incoming.body = target;
-    setOccupant(anchor, incoming, releases);
-  }
-  ref.draft = null;
+  if (incoming) setOccupant(anchor, incoming, releases);
+  target.draft = null;
 
   const moving = !stayed || needsPlace(target, anchor);
   const ev = debug.enabled && (draft || moving) && debug.emit({
     type: draft ? 'flush' : 'place', target, pass: draft?.pass ?? 0,
   });
   withCause(ev, () => {
-    const changed = draft && reconcileSegments(target, stayed ? anchor : null, draft, releases);
+    const changed = draft && reconcileSegments(target, stayed ? anchor : null, draft, node.oldList, releases);
     if (changed || moving) placeChain(target, anchor, target.committed);
     if (!draft) {
       if (moving) deliver(target, anchor);
       return;
     }
-    if (draft.edits) applyEdits(node, byRef, releases, commits);
+    if (draft.edits) applyEdits(node, byTarget, releases, commits);
     deliver(target, anchor);
   });
 }
