@@ -88,7 +88,7 @@ export function commit(inst) {
   withCause(ev, () => {
     const plan = planCommit(root);
     for (const node of plan.steps) {
-      if (node[STAGED]) continue;
+      if (node.leave) continue;
       const target = node.target;
       clearOwners(target);
       if (target.draft) {
@@ -102,18 +102,26 @@ export function commit(inst) {
     try {
       tryStep(errors, () => {
         for (const node of plan.steps)
-          if (!node[STAGED] && node.target.anchor && node.target.anchor !== node.anchor)
+          if (!node.leave && node.target.anchor && node.target.anchor !== node.anchor)
             parkSegs(node.target);
         claimSegments(plan.steps, plan.byTarget, plan.dyingSet);
         for (let i = plan.dying.length - 1; i >= 0; i--) {
           const body = plan.dying[i], segs = body.committed;
-          for (let j = segs.length - 1; j >= 0; j--)
+          for (let j = segs.length - 1; j >= 0; j--) {
             if (segs[j].owner === body) evictSeg(segs[j], releases);
+            else for (const binding of segs[j].bindings) endClaim(binding.occupant, releases);
+          }
           body.committed = [];
+          endClaim(body, releases);
         }
         for (const node of plan.steps) {
-          if (node[STAGED]) commits.push(node);
-          else applyOne(node, plan.byTarget, releases, commits);
+          if (node.leave) {
+            const left = node.leave;
+            if (left.commits) for (const item of left.commits) commits.push(item);
+            if (left.entry?.claim) commits.push(left.entry);
+          } else {
+            applyOne(node, plan.byTarget, releases);
+          }
         }
         disposeBodies(plan.dying);
       });
@@ -138,7 +146,7 @@ export function commit(inst) {
       }
       if (!errors.length) debug.enabled && ev && debug.emit({ type: 'settled', target: root });
       if (errors.length === 1) throw errors[0];
-      if (errors.length > 1) throw new AggregateError(errors, 'temtie/core: multiple errors during cleanup');
+      if (errors.length > 1) throw new AggregateError(errors, 'temtie/core: multiple errors during commit');
     } finally {
       PHASE = IDLE;
     }
@@ -605,7 +613,7 @@ function planCommit(root) {
     throw new Error('temtie/core: cannot commit an unanchored capture');
 
   const makeNode = (target, anchor, parentNode, entry = null) => ({
-    target, anchor, parentNode, entry, draft: target.draft, children: null, oldList: null,
+    target, anchor, parentNode, entry, draft: target.draft, children: null, oldList: null, commits: null,
   });
 
   // Pass 1A: walk planned targets (last-hole-wins per target) and keep untouched committed children.
@@ -657,12 +665,12 @@ function planCommit(root) {
     const node = stack.pop();
     if (node.leave) {
       ancestors.delete(node.leave.target);
-      if (node.leave.entry?.claim) steps.push(node.leave.entry);
+      if (node.leave.entry?.claim || node.leave.draft?.edits) steps.push(node);
       continue;
     }
     if (node.entry && ancestors.has(node.target)) throw new Error(CYCLE_ERR);
     steps.push(node);
-    if (node.children || node.entry?.claim) {
+    if (node.children || node.entry?.claim || node.draft?.edits) {
       ancestors.add(node.target);
       stack.push({ leave: node });
       if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
@@ -681,7 +689,7 @@ function planCommit(root) {
 
 function claimSegments(steps, byTarget, dyingSet) {
   for (const node of steps) {
-    if (node[STAGED] || !node.draft?.created) continue;
+    if (node.leave || !node.draft?.created) continue;
     const { target, anchor, draft } = node, created = draft.created;
     const occ = anchor.occupant, destBody = (occ?.spec ?? null) === target.spec ? occ?.body : null;
     const destDying = destBody && dyingSet.has(destBody) ? destBody : null;
@@ -864,7 +872,7 @@ function indexCreated(target, created) {
   }
 }
 
-function applyEdits(node, byTarget, releases, commits) {
+function applyEdits(node, byTarget, releases) {
   for (const [binding, entry] of node.draft.edits) {
     if (entry?.[STAGED]) {
       if (entry.ref) {
@@ -872,7 +880,7 @@ function applyEdits(node, byTarget, releases, commits) {
         if (child.parentNode !== node || child.anchor !== binding) setOccupant(binding, null, releases);
       } else {
         setOccupant(binding, entry.claim, releases);
-        commits.push(entry);
+        (node.commits ??= []).push(entry);
       }
       continue;
     }
@@ -886,7 +894,7 @@ function applyEdits(node, byTarget, releases, commits) {
   }
 }
 
-function applyOne(node, byTarget, releases, commits) {
+function applyOne(node, byTarget, releases) {
   const { target, anchor, entry, draft } = node;
   const incoming = entry && (entry.claim ?? target.occ);
   const parent = node.parentNode ? node.parentNode.target : target.parent;
@@ -918,7 +926,7 @@ function applyOne(node, byTarget, releases, commits) {
       if (moving) deliver(target, anchor);
       return;
     }
-    if (draft.edits) applyEdits(node, byTarget, releases, commits);
+    if (draft.edits) applyEdits(node, byTarget, releases);
     deliver(target, anchor);
   });
 }
