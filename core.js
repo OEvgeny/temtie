@@ -25,6 +25,7 @@ let PASS = 0;
 let PHASE = IDLE;
 
 const same = (a, b) => a === b || (a !== a && b !== b);
+const hasOwnEnum = Object.prototype.propertyIsEnumerable;
 const carriesIdentity = (key) => key !== undefined && key !== null && key !== true && key !== false;
 const coerceChild = (value) => (value == null || value === false ? '' : String(value));
 
@@ -403,7 +404,7 @@ function makeSegment(site, keyed, key) {
 function writeSpread(binding, next) {
   const bag = binding.bag;
   for (const name of Object.keys(bag))
-    if (!(name in next)) {
+    if (!hasOwnEnum.call(next, name)) {
       bag[name] = UNSET;
       binding.builder.unsetProp(binding.node, name);
       delete bag[name];
