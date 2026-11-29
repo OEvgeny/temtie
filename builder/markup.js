@@ -5,7 +5,7 @@
 import { compileTemplate } from '../parser.js';
 
 function el(type) {
-  return { type, children: [], props: {}, parent: null };
+  return { type, children: [], props: Object.create(null), parent: null };
 }
 
 function cloneShallow(node, parent) {
@@ -15,8 +15,8 @@ function cloneShallow(node, parent) {
     return copy;
   }
   if (node.marker) return { marker: true, parent };
-  const copy = { type: node.type, children: [], props: node.props ? { ...node.props } : {}, parent };
-  if (node.sources) copy.sources = { ...node.sources };
+  const copy = { type: node.type, children: [], props: node.props ? Object.assign(Object.create(null), node.props) : Object.create(null), parent };
+  if (node.sources) copy.sources = Object.assign(Object.create(null), node.sources);
   return copy;
 }
 
@@ -247,7 +247,7 @@ export class MarkupBuilder {
 
   setProp(node, name, value, source) {
     node.props[name] = value;
-    if (source !== undefined && namesUnknown(source)) (node.sources ??= {})[name] = source;
+    if (source !== undefined && namesUnknown(source)) (node.sources ??= Object.create(null))[name] = source;
     else if (node.sources) delete node.sources[name];
   }
 
