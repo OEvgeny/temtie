@@ -3,10 +3,10 @@
 **Immediate-mode templates that remember their place in the DOM.**
 
 You write ordinary JavaScript — loops, `if` statements, functions — and call
-tagged templates. Those calls only record a draft; nothing touches the DOM 
-until you call `commit()`. When you do, Temtie updates existing nodes in place,
-moves reordered items with minimal DOM mutations, and removes anything
-the new pass left out.
+tagged templates. Those calls only record a draft; nothing touches the DOM until
+you call `commit()`. When you do, Temtie updates existing nodes in place, moves
+reordered items with minimal DOM mutations, and removes anything the new pass
+left out.
 
 There is no virtual DOM, no build-time compiler, and no reactive primitives.
 
@@ -49,25 +49,24 @@ render();
 Three rules explain almost everything in Temtie:
 
 1. **Call sites keep their identity.** Calling the same tagged template literal
-   again reuses the DOM nodes it created last time and updates only the values
-   that changed. Inside a loop, `#key${id}` ties a row to an ID instead of its
-   position so reordering moves existing nodes instead of rebuilding them.
-2. **Staging is inert.** Calling ``capture.html`...` `` only records a draft.
-   It does not mutate the DOM or trigger side effects, so you can abandon
-   a half-written pass with `discard()`, leaving the live DOM untouched.
-3. **`commit(capture)` settles in three phases:**
-   - **Plan**: resolves capture ownership and moves, and checks for cycles
-     without touching the DOM. If anything throws here, nothing on screen
+   again reuses the DOM nodes it created last time and updates only the slots
+   that changed. Inside a loop, `#key${id}` ties a segment to an ID instead of
+   its position so reordering moves existing nodes instead of rebuilding them.
+2. **Staging is inert.** Calling `` target.html`...` `` only records a draft.
+   It does not mutate the DOM, so you can abandon an incomplete pass with
+   `discard()`, leaving the live DOM untouched.
+3. **`commit(target)` settles in two phases:**
+   - **Plan**: resolves target ownership, moves, and cycles without touching
+     the DOM. If anything throws here, drafts stay intact and nothing on screen
      changes.
    - **Apply**: removes dropped segments, moves reordered segments minimally
      (using longest increasing subsequence), and writes changed slots.
-   - **Effects**: runs `release()` on departing contracts first, then runs
-     `commit()` hooks post-order (children before parents).
 
-## Mounts And Captures
+## Mounts and Captures
 
-`mount(container, { html, svg })` attaches a root capture to a container. Each passed
-builder becomes a tagged-template channel on every capture under that root.
+`mount(container, builders)` attaches a root target to a container. Each entry
+in `builders` becomes a tagged-template channel inherited by every capture
+seated under that root.
 
 ```js
 const app = mount(document.body, { html: dom });
@@ -75,9 +74,9 @@ app.html`<main>Hello</main>`;
 commit(app);
 ```
 
-`capture()` creates a standalone capture target you can place inside a template slot.
-Once anchored, it inherits the same channels and can be committed on its own
-without re-rendering its parent:
+`capture()` creates a standalone target you can interpolate into a slot. Once
+anchored, it gains the same channels and can be committed on its own without
+re-rendering its parent:
 
 ```js
 const shell = mount(document.body, { html: dom });
@@ -88,40 +87,37 @@ commit(shell);
 
 setInterval(() => {
   clock.html`<time>${new Date().toLocaleTimeString()}</time>`;
-  commit(clock); // only updates the clock; shell does not re-run
+  commit(clock); // updates only the clock; shell does not re-run
 }, 1000);
 ```
 
-Captures you do not touch in a pass keep their committed output. Because a `for`
-loop over an empty array makes zero calls, call `reset(list)` beforehand when
-empty should mean "remove all rows" — any rows the loop *does* emit still reuse
-their existing DOM nodes.
+Captures you do not touch during a render pass keep their committed output.
+Because a `for` loop over an empty array makes zero calls, call `reset(list)`
+beforehand when empty should mean "remove all rows" — any rows the loop *does*
+emit still reuse their existing DOM nodes.
 
-## Updating, Amending, And Discarding
+## Draft Controls
 
-Temtie gives you three explicit draft controls between renders and `commit()`:
+Between template calls and `commit()`, Temtie gives you three explicit draft
+controls:
 
-- **`reset(target)`** starts a fresh replacement pass (staging emptiness). Any
-  segments you emit before `commit()` still reuse existing nodes by call site
+- **`reset(target)`** starts a fresh replacement pass (staging emptiness).
+  Segments you emit before `commit()` still reuse existing nodes by call site
   and `#key`; anything you omit is removed on commit.
-- **`amend(target)`** updates only the segments you touch (and appends any new
-  ones) without dropping untouched segments. Useful for updating selected keyed
-  rows without re-emitting the whole list. An unchanged, clean segment chain
-  needs only a boundary check during commit; changed lists, moved captures, or
-  uncertain placement require full verification:
+- **`amend(target)`** updates only the segments you touch and appends any new
+  ones, leaving untouched segments in place. Amending existing rows avoids
+  re-emitting or scanning the rest of the list:
 
 ```js
-// Create one call site so amend() targets the same keyed segments
+// Reuse one call site so amend() targets the same keyed segments
 const renderRow = (row) => list.html`<li #key${row.id}>${row.text}</li>`;
 
-// Full render
 function renderAll(rows) {
   reset(list);
   for (const row of rows) renderRow(row);
   commit(list);
 }
 
-// Record a single-row edit without re-emitting the whole list
 function updateRow(row) {
   amend(list);
   renderRow(row);
@@ -129,8 +125,8 @@ function updateRow(row) {
 }
 ```
 
-- **`discard(target)`** cancels the current uncommitted draft so the committed
-  DOM stays as it was, e.g. for error recovery:
+- **`discard(target)`** cancels the current uncommitted draft while keeping the
+  committed DOM intact — for example, during error recovery:
 
 ```js
 try {
@@ -144,13 +140,69 @@ try {
 commit(app);
 ```
 
+## Slots and Template Syntax
+
+Templates support three kinds of slots:
+
+- **Child slots** (`<p>${text}</p>`): plain values update a single text node in
+  place (never parsed as HTML, with no extra comment markers). `null`,
+  `undefined`, and `false` write empty text.
+- **Attribute / property slots** (`<button disabled=${locked} onclick=${save}>`):
+  on `DOMBuilder`, `on*` functions bind directly as properties, standard form
+  properties (`value`, `checked`, `indeterminate`, `selected`) sync directly on
+  their elements, booleans toggle attributes, and other values write via
+  `setAttribute`.
+- **Spread slots** (`<input ...${props}>`): diffs own enumerable keys against the
+  previous object and unsets omitted keys. Pass a fresh object when props change
+  — mutating the same object in place looks unchanged.
+
+Captures can be placed in both child slots and attribute/property slots. Spread
+slots only accept plain prop objects.
+
+### Property Captures
+
+Placing a capture in an attribute or property slot delivers its rendered fragment
+through the builder's `setProp()` operation instead of mounting into a child
+element:
+
+- When the capture moves away or its host is removed, Temtie preserves any
+  moving nodes before clearing the slot through `unsetProp()`.
+- An empty capture — including a freshly seated capture with no staged calls
+  yet — still delivers an empty fragment so the receiver updates rather than
+  retaining stale content.
+- Temtie still owns the rendered nodes and may include internal marker nodes as
+  boundaries. Receivers may adopt nodes from the delivered fragment, but should
+  ignore boundary markers and must not destroy nodes that Temtie moves away.
+
+### Syntax Rules
+
+Template parsing belongs to the builder, not the core runtime — these rules
+apply only to builders that use the built-in `temtie/parser.js` (`dom`, `svg`,
+and `markup`). Custom builders can implement `compile()` with their own parser
+or template syntax.
+
+The built-in parser is deliberately small and strict — malformed templates throw
+a `SyntaxError` at compile time:
+
+- Dynamic attributes must be unquoted: `class=${name}` (not `class="${name}"`).
+- Spreads use exact `...${props}` inside an opening tag.
+- `#key${value}` pins segment identity in loops; it must sit on a root element
+  of the template and is never written to the medium. `undefined`, `null`,
+  `true`, and `false` carry no key identity (`0`, `''`, and `NaN` do).
+- Tag names start with an ASCII letter; stray or mismatched closing tags throw.
+  Attribute names may keep prefixes like `.value`, `@click`, or `?disabled`
+  for custom builders.
+- Templates compile once per call site per builder and are cached.
+
+## Failure Semantics
+
 ### Failed Template Calls
 
 A tagged-template call prepares one segment before accepting it into the draft.
-If compilation, instantiation, value conversion, or `stage()` throws, that
-segment contributes no list entry or slot edits, and consumes no position or
-key. The original exception propagates; earlier accepted segments remain.
-You can catch the error and retry the same address:
+If compilation, instantiation, or value conversion throws, that call contributes
+no list entry, slot edit, position, or key. The original exception propagates
+and earlier accepted calls remain intact, so you can catch and retry the same
+address:
 
 ```js
 const row = (id, text) => list.html`<li #key${id}>${text}</li>`;
@@ -166,116 +218,52 @@ for (const item of items) {
 commit(list);
 ```
 
-A failed first call does not start a replacement pass. An explicit `reset()` or
-`amend()` made beforehand still takes effect. If you omit the failed row from
-an existing replacement pass, commit removes it; an amendment leaves its old
-segment in place.
-
-This is segment preparation, not a transaction around callbacks. Successful
-calls and draft controls on existing captures are not undone when a surrounding
-call fails. Newly constructed, unpublished contract bodies and work owned only
-by them are abandoned without running lifecycle hooks. Interpolation expressions
-run before the tagged function is entered and are outside this boundary.
-Neither `commit()` nor live writes through `handle.set()` are allowed while a
-template call is being prepared.
+A failed first call does not start a replacement pass, though an explicit
+`reset()` or `amend()` beforehand still takes effect. Segment preparation guards
+only the failed segment, not interpolation expressions evaluated before entering
+the tag; calling `commit()` while a template call is being prepared is rejected.
 
 ### Commit Failures
 
-Plan rejection consumes no drafts and leaves live output untouched. Apply treats
-builder operations as infallible. In Effects, every departing `release()` and
-arriving `commit()` runs even if one throws; multiple errors throw an
-`AggregateError`.
+Plan errors reject without consuming drafts or touching live output. Apply
+treats builder operations as infallible.
 
-## Slots And Template Syntax
-
-Templates support three kinds of slots:
-
-- **Child slots** (`<p>${text}</p>`): plain values write directly into a single
-  text node (never parsed as HTML, no extra comment markers). `null`,
-  `undefined`, and `false` write empty text.
-- **Attribute / property slots** (`<button disabled=${locked} onclick=${save}>`):
-  on `DOMBuilder`, `on*` functions bind directly as properties, standard form
-  properties (`value`, `checked`, `indeterminate`, `selected`) sync directly,
-  booleans toggle attributes, and other values write via `setAttribute`.
-- **Spread slots** (`<input ...${props}>`): diffs keys against the previous
-  bag and removes omitted keys. Pass a new object when props change — mutating
-  the same object in place is treated as unchanged.
-
-Captures can be placed in both child slots and attribute/property slots (passing
-rendered fragments as props). Spread slots only accept plain prop objects.
-
-### Attribute / Property Capture Protocol
-
-A property capture delivers its rendered fragment through the builder's
-`setProp()` operation:
-
-- **Vacant:** moving the capture away or removing its host clears the previous
-  assignment through `unsetProp()`. Nodes that are moving are preserved before
-  the receiver is cleared.
-- **Occupied but empty:** an empty target still delivers an empty fragment;
-  the receiver is notified rather than left with its previous contents.
-- **Untouched:** a fresh capture with no staged calls delivers an empty fragment.
-
-The nodes remain Temtie-owned: receivers may adopt them, but must not destroy
-nodes that Temtie has moved away. Fragments may contain internal marker nodes;
-receivers should treat them as boundaries, not content. Temtie reuses the
-leading boundary across deliveries
-and removes it when the property capture leaves. A receiver that consumes the
-fragment requires its nodes to be gathered again before the next delivery;
-those transport moves are separate from the minimal keyed reordering inside
-an unconsumed fragment.
-
-For custom DOM accessors, use the receiver's `Symbol.for('temtie.propNames')`
-set to make both assignment and clearing explicitly property-based.
-
-### Syntax Rules
-
-The template parser is deliberately small and strict — malformed templates throw
-a `SyntaxError` at compile time:
-
-- Dynamic attributes must be unquoted: `class=${name}` (not `class="${name}"`).
-- Spreads use exact `...${props}` inside an opening tag.
-- `#key${value}` pins segment identity in loops; it must sit on a root element
-  of the template and is never written to the DOM. `undefined`, `null`, `true`,
-  and `false` carry no key identity (`0`, `''`, and `NaN` do).
-- Tag names start with an ASCII letter; attribute names may keep prefixes like
-  `.value`, `@click`, or `?disabled` for custom builders.
-- Templates compile once per call site per builder and are cached.
-
-<!-- 
-## Extending Slots With Value Contracts
+<!--
+## Extending Slots with Value Contracts
 
 Core stays small by giving userland a single extension point: any object or
-function carrying `[Symbol.for('temtie.value')]` is treated as a **value
-contract**.
+function carrying `[Symbol.for('temtie.value')]` acts as a **value contract**.
 
 The symbol points to a static descriptor `{ stage?, commit?, release? }` (or a
 bare function as shorthand for `{ stage }`; TypeScript users can import
-`import type { ValueDescriptor } from 'temtie'`). Keep descriptors stable
-across passes — the descriptor identity keeps the claim alive in that hole —
-and pass fresh, immutable payload objects when values change. All contract
-callbacks are synchronous, and `prev` is the retained previous payload value,
-not a deep snapshot:
+`ValueDescriptor`, `StageFn`, and `Handle` from `'temtie'`). Keep descriptor
+references stable across passes — descriptor identity keeps the claim alive in
+that slot — and pass fresh, immutable payload objects when values change:
 
-- **`stage(target, prev, next)`** runs synchronously when the template is
-  staged (DOM-free). Use it to stage child templates into `target`, expose
-  `target` to caller code, or skip work when `prev` matches `next`. `prev` is
-  `undefined` on first mount and only advances once the target's writes and
-  descendants finish applying. Discarded drafts abandon staged work without
+- **`stage(target, prev, next)`** runs synchronously when the template is staged
+  (DOM-free). Use it to stage child templates into `target` or skip work when
+  inputs have not changed. `prev` starts as `undefined` and advances only once
+  the target finishes applying. Discarded drafts drop staged work without
   running `commit()` or `release()`.
-- **`commit(handle, prev, next)`** runs in the **Effects** phase (post-order,
-  after the DOM is updated and departing claims have released). `handle` gives
-  you `{ kind, builder, node, marker, prop, target }` — with `handle.target`
-  non-null when the descriptor has `stage`, or `handle.set()` when it does not.
-- **`release(handle, current)`** runs when the claim leaves the hole or its
-  segment is dropped, before any arriving `commit()` runs.
+- **`commit(handle, prev, next)`** runs in **Effects** (post-order, after the
+  DOM updates and departing `release()` calls finish). `handle` provides
+  `{ kind, builder, node, marker, prop, target }` — with `handle.target` set
+  when the descriptor defines `stage`, or `handle.set(value)` when it does not.
+- **`release(handle, current)`** runs bottom-up when the claim leaves the slot
+  or its segment is dropped, before any arriving `commit()` hooks fire.
+
+In Effects, every departing `release()` and arriving `commit()` runs even if one
+throws; multiple errors throw an `AggregateError`.
+
+For custom DOM accessors, receivers can expose a `Symbol.for('temtie.propNames')`
+`Set` so both property assignment and clearing use direct property access.
 
 ```js
 /** @import { ValueDescriptor } from 'temtie' */
 
 const VALUE = Symbol.for('temtie.value');
 
-// Example 1: element ref (runs in Effects, no child target allocated)
+// Element ref (runs in Effects; no child target allocated)
 /** @type {ValueDescriptor} */
 const REF = {
   commit(handle, prev, next) {
@@ -288,7 +276,7 @@ const REF = {
 };
 const ref = (fn) => ({ [VALUE]: REF, fn });
 
-// Example 2: memoized subtree (runs in Plan; failed Plan work is abandoned)
+// Memoized subtree (stages synchronously when inputs change; discarded if unused)
 /** @type {ValueDescriptor} */
 const MEMO = {
   stage(target, prev, next) {
@@ -300,34 +288,42 @@ const MEMO = {
 const memo = (key, render) => ({ [VALUE]: MEMO, key, render });
 
 function render(count) {
-  app.html`<div ref=${ref((el) => console.log(el))}>${memo(count, (t) => t.html`<b>${count}</b>`)}</div>`;
+  app.html`
+    <div ref=${ref((el) => console.log(el))}>
+      ${memo(count, (t) => t.html`<b>${count}</b>`)}
+    </div>
+  `;
   commit(app);
 }
 
 render(1);
 ```
 
-A few guardrails built into contracts:
+Contract guardrails:
+
 - A contract with `stage` renders into `handle.target` (no `handle.set()`); a
   contract without `stage` writes through `handle.set()` (`handle.target` is
   `null`).
-- `commit()` is rejected while staging, applying, or running effects.
-- Staging into a target while its own template is mid-stage is rejected. -->
+- Calling `commit()` while staging, applying, or running effects is rejected.
+- Mutating a target while staging its own template is rejected.
+- Neither `commit()` nor `handle.set()` may run while a template call is being
+  prepared.
+-->
 
-## Builders: DOM, SVG, And Markup
+## Builders: DOM, SVG, and Markup
 
 Temtie never touches browser globals directly — all node creation, movement, and
 property writes go through a builder (`import type { Builder } from 'temtie'`).
-Keep Temtie-owned node order under its control: the placement cache tracks
-Temtie's structural operations, not arbitrary external DOM reordering.
-Property-fragment receivers remain subject to full checks because they may
-adopt nodes later.
+Keep Temtie-owned node order under Temtie's control: placement checks track
+Temtie's structural operations rather than arbitrary external DOM reordering
+(property-fragment receivers are always re-checked because they may adopt
+delivered nodes).
 
 ### DOM & SVG
 
 `dom` and `svg` are ready-to-use instances of `DOMBuilder` and `SVGBuilder`
-bound to `globalThis.document`. Pass a custom `document` (for iframes or test
-DOMs) by instantiating the classes directly:
+bound to `globalThis.document`. Instantiate the classes directly to target a
+different `document` (such as an `iframe` or test DOM):
 
 ```js
 import { mount, commit } from 'temtie/core.js';
@@ -346,10 +342,9 @@ const frameApp = mount(frameDoc.body, {
 });
 ```
 
-Inside `DOMBuilder`, `<svg>` automatically switches children to the SVG
-namespace and `<foreignObject>` switches back to HTML. `DOMBuilder.voidElements`
-and `SVGBuilder.voidElements` are mutable `Set`s you can copy/customize in a
-subclass.
+Inside `DOMBuilder`, `<svg>` automatically switches descendants to the SVG
+namespace and `<foreignObject>` returns to HTML. `DOMBuilder.voidElements` and
+`SVGBuilder.voidElements` are `Set`s you can copy and customize on a subclass.
 
 ### Markup (SSR / Headless)
 
@@ -371,9 +366,9 @@ serialize(root); // '<article><h1>Hello &lt;world&gt;</h1></article>'
 
 ## Debugging
 
-`temtie/debug.js` is a lightweight event hub that emits structured lifecycle
-events (`mount`, `call`, `stage`, `claim`, `write`, `move`, `drop`, `commit`,
-`flush`, `place`, `settled`, `end`, `dispose`, `compile`, `compiled`,
+`temtie/debug.js` is a lightweight event hub emitting structured lifecycle
+events (`mount`, `call`, `stage`, `claim`, `write`, `deliver`, `move`, `drop`,
+`commit`, `flush`, `place`, `settled`, `end`, `dispose`, `compile`, `compiled`,
 `assert-failed`). When no listener is attached, event objects are not allocated.
 
 ```js
@@ -393,22 +388,17 @@ Set `debug.stacks = true` to include captured call stacks on `stage` and
 
 ## API Reference
 
-### `temtie/core.js`
-
-- **`mount(container, builders)`** — mounts a root target on `container` using
-  the `{ [channel]: builder }` map and returns its target instance.
-- **`capture()`** — creates a free target reference; gains builder channels once
-  interpolated into a child or attribute slot.
-- **`commit(target)`** — runs Plan → Apply → Effects for `target` and all staged
-  or moved descendants under it.
-- **`reset(target)`** — stages an empty replacement pass (next `commit()` clears
-  anything not re-emitted).
-- **`amend(target)`** — starts an incremental pass that updates touched segments
-  and appends new ones without dropping untouched segments.
-- **`discard(target)`** — cancels the uncommitted draft on `target`, keeping the
-  committed output intact.
-- **`TEMPLATE_HOLE_TYPES`** — `{ CHILD, ATTR, SPREAD }` constants for
-  custom template compilers/builders.
+- **`temtie/core.js`** — `mount(container, builders)`, `capture()`,
+  `commit(target)`, `reset(target)`, `amend(target)`, `discard(target)`, and
+  `TEMPLATE_HOLE_TYPES` (`{ CHILD, ATTR, SPREAD }`).
+- **`temtie/builder/dom.js`** — `DOMBuilder`, `SVGBuilder`, `dom`, and `svg`.
+- **`temtie/builder/markup.js`** — `MarkupBuilder`, `markup`, and
+  `serialize(node)`.
+- **`temtie/parser.js`** — `compileTemplate(strings, builder)` and
+  `TEMPLATE_HOLE_TYPES` for custom template builders.
+- **`temtie/debug.js`** — default-exported `debug` event hub.
+- **`types.d.ts`** — TypeScript module declarations (`Builder`,
+  `TemplateBuilder`, `Template`, `Instance`, `DebugEvent`, and more).
 
 ## License
 
