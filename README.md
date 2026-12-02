@@ -56,9 +56,8 @@ Three rules explain almost everything in Temtie:
    It does not mutate the DOM, so you can abandon an incomplete pass with
    `discard()`, leaving the live DOM untouched.
 3. **`commit(target)` settles in two phases:**
-   - **Plan**: resolves target ownership, moves, and cycles without touching
-     the DOM. If anything throws here, drafts stay intact and nothing on screen
-     changes.
+   - **Plan**: resolves placements, moves, and cycles without touching the DOM.
+     If anything throws here, drafts stay intact and nothing on screen changes.
    - **Apply**: removes dropped segments, moves reordered segments minimally
      (using longest increasing subsequence), and writes changed slots.
 
@@ -75,8 +74,8 @@ commit(app);
 ```
 
 `capture()` creates a standalone target you can interpolate into a slot. Once
-anchored, it gains the same channels and can be committed on its own without
-re-rendering its parent:
+interpolated, it gains the same channels; once committed (anchored), it can also
+be committed on its own without re-rendering its parent:
 
 ```js
 const shell = mount(document.body, { html: dom });
@@ -227,88 +226,6 @@ the tag; calling `commit()` while a template call is being prepared is rejected.
 
 Plan errors reject without consuming drafts or touching live output. Apply
 treats builder operations as infallible.
-
-<!--
-## Extending Slots with Value Contracts
-
-Core stays small by giving userland a single extension point: any object or
-function carrying `[Symbol.for('temtie.value')]` acts as a **value contract**.
-
-The symbol points to a static descriptor `{ stage?, commit?, release? }` (or a
-bare function as shorthand for `{ stage }`; TypeScript users can import
-`ValueDescriptor`, `StageFn`, and `Handle` from `'temtie'`). Keep descriptor
-references stable across passes — descriptor identity keeps the claim alive in
-that slot — and pass fresh, immutable payload objects when values change:
-
-- **`stage(target, prev, next)`** runs synchronously when the template is staged
-  (DOM-free). Use it to stage child templates into `target` or skip work when
-  inputs have not changed. `prev` starts as `undefined` and advances only once
-  the target finishes applying. Discarded drafts drop staged work without
-  running `commit()` or `release()`.
-- **`commit(handle, prev, next)`** runs in **Effects** (post-order, after the
-  DOM updates and departing `release()` calls finish). `handle` provides
-  `{ kind, builder, node, marker, prop, target }` — with `handle.target` set
-  when the descriptor defines `stage`, or `handle.set(value)` when it does not.
-- **`release(handle, current)`** runs bottom-up when the claim leaves the slot
-  or its segment is dropped, before any arriving `commit()` hooks fire.
-
-In Effects, every departing `release()` and arriving `commit()` runs even if one
-throws; multiple errors throw an `AggregateError`.
-
-For custom DOM accessors, receivers can expose a `Symbol.for('temtie.propNames')`
-`Set` so both property assignment and clearing use direct property access.
-
-```js
-/** @import { ValueDescriptor } from 'temtie' */
-
-const VALUE = Symbol.for('temtie.value');
-
-// Element ref (runs in Effects; no child target allocated)
-/** @type {ValueDescriptor} */
-const REF = {
-  commit(handle, prev, next) {
-    if (prev && prev.fn !== next.fn) prev.fn(null);
-    next.fn(handle.node);
-  },
-  release(_handle, cur) {
-    cur.fn(null);
-  },
-};
-const ref = (fn) => ({ [VALUE]: REF, fn });
-
-// Memoized subtree (stages synchronously when inputs change; discarded if unused)
-/** @type {ValueDescriptor} */
-const MEMO = {
-  stage(target, prev, next) {
-    if (prev && prev.key === next.key) return;
-    reset(target);
-    next.render(target);
-  },
-};
-const memo = (key, render) => ({ [VALUE]: MEMO, key, render });
-
-function render(count) {
-  app.html`
-    <div ref=${ref((el) => console.log(el))}>
-      ${memo(count, (t) => t.html`<b>${count}</b>`)}
-    </div>
-  `;
-  commit(app);
-}
-
-render(1);
-```
-
-Contract guardrails:
-
-- A contract with `stage` renders into `handle.target` (no `handle.set()`); a
-  contract without `stage` writes through `handle.set()` (`handle.target` is
-  `null`).
-- Calling `commit()` while staging, applying, or running effects is rejected.
-- Mutating a target while staging its own template is rejected.
-- Neither `commit()` nor `handle.set()` may run while a template call is being
-  prepared.
--->
 
 ## Builders: DOM, SVG, and Markup
 
