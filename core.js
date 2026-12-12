@@ -325,13 +325,13 @@ function makeChannel(builder) {
         if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
           const spec = raw[VALUE];
           if (spec !== undefined) {
-            pending ??= { linked: null, claims: null, attached: null };
+            pending ??= { linked: null, claims: null, opened: null, attached: null };
             (edits ??= []).push(binding, resolveClaim(target, draft, pending, binding, !!owned, spec, raw));
             continue;
           }
           const child = raw[PRIVATE];
           if (child) {
-            pending ??= { linked: null, claims: null, attached: null };
+            pending ??= { linked: null, claims: null, opened: null, attached: null };
             (edits ??= []).push(binding, resolveBody(target, draft, pending, binding, child));
             continue;
           }
@@ -369,6 +369,7 @@ function makeChannel(builder) {
           if (claim.draft) discardDraft(claim.draft);
           detachTarget(claim);
         }
+        if (pending.opened) for (const claim of pending.opened) if (claim.draft) discardDraft(claim.draft);
         if (pending.attached) for (let i = pending.attached.length - 1; i >= 0; i--) {
           const [child, prevBorrow] = pending.attached[i];
           if (!child.owners?.size && !child.draft) detachTarget(child);
@@ -522,6 +523,7 @@ function resolveClaim(parent, draft, pending, binding, owned, spec, raw) {
   }
   if (stageFn) {
     linkChild(draft, pending, claim);
+    if (reused && !claim.draft) (pending.opened ??= []).push(claim);
     stageFn(claim.inst, reused && claim.staged !== UNSET ? claim.staged : undefined, raw);
   }
   return { [STAGED]: true, ref: stageFn ? claim : null, claim, next: raw };
