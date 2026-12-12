@@ -77,6 +77,7 @@ declare module 'temtie' {
     | undefined
     | object;
 
+  /** `set` is present only when `target` is null: a contract with a `stage` owns its own target. */
   export interface Handle<B extends Builder<any, any> = Builder<any, any>, Bs extends Builders = DefaultBuilders> {
     readonly kind: 'child' | 'attr';
     readonly builder: B;
@@ -92,6 +93,11 @@ declare module 'temtie' {
     prev: V | undefined,
     next: V
   ) => void;
+
+  /** A bare `stage` function is a contract on its own: the runtime uses it directly. */
+  export type ValueSpec<V = any, Bs extends Builders = DefaultBuilders> =
+    | ValueDescriptor<V, any, Bs>
+    | StageFn<V, Bs>;
 
   export interface ValueDescriptor<
     V = any,
@@ -128,18 +134,37 @@ declare module 'temtie' {
   export interface DebugTarget {
     readonly parent: DebugTarget | null;
     readonly children: ReadonlySet<DebugTarget>;
+    readonly anchor: DebugBinding | null;
+    readonly committed: readonly DebugSegment[];
+    /** null while the target is idle; an open draft is what staging writes into. */
+    readonly draft: DebugDraft | null;
+  }
+
+  export interface DebugDraft {
+    readonly mode: 'replace' | 'amend';
+    readonly pass: number;
   }
 
   export type DebugVia = 'render' | 'discard' | 'reset' | 'amend';
 
   export type DebugOccupant =
-    | { readonly kind: 'plain' }
+    | { readonly kind: 'plain'; readonly prev: unknown }
     | { readonly kind: 'body'; readonly body: DebugTarget }
-    | { readonly kind: 'instance'; readonly body: DebugTarget | null; readonly spec: object | Function };
+    | {
+        readonly kind: 'instance';
+        readonly body: DebugTarget | null;
+        readonly spec: object | Function;
+        readonly alive: boolean;
+      };
 
+  /** A hole binding, and the mount container host that anchors a root target. */
   export interface DebugBinding {
     readonly dest: { readonly kind: 'root' | 'child' | 'attr' | 'spread' };
-    readonly slot: number;
+    /** absent on a mount container host, which no segment owns */
+    readonly seg?: DebugSegment;
+    readonly slot?: number;
+    /** null on a host before its first placement */
+    readonly builder?: Builder | null;
     readonly node?: unknown;
     readonly marker?: unknown;
     readonly prop?: PropertyKeyLike;
@@ -148,6 +173,11 @@ declare module 'temtie' {
 
   export interface DebugSegment {
     readonly template: Template;
+    readonly builder: Builder;
+    readonly keyed: boolean;
+    readonly key: unknown;
+    readonly start: unknown;
+    readonly end: unknown;
   }
 
   interface DebugEventBase {
@@ -168,7 +198,7 @@ declare module 'temtie' {
     | { type: 'commit' | 'flush' | 'place'; target: DebugTarget; pass: number }
     | { type: 'settled'; target: DebugTarget }
     | { type: 'dispose'; target: DebugTarget }
-    | { type: 'compile'; builder: Builder; target: DebugTarget | null; pass?: number; site: TemplateStringsArray; html: string }
+    | { type: 'compile'; builder: Builder; target: DebugTarget; pass: number; site: TemplateStringsArray; html: string }
     | { type: 'compiled'; template: Template }
     | { type: 'assert-failed'; error: Error; assert?: string }
   );
@@ -250,12 +280,34 @@ declare module 'temtie/builder/dom.js' {
 declare module 'temtie/builder/markup.js' {
   import type { Builder, TemplateBuilder } from 'temtie';
 
+  export interface MarkupElement {
+    readonly type: string;
+    readonly children: MarkupNode[];
+    readonly props: Record<string, unknown>;
+    readonly sources?: Record<string, string>;
+    readonly parent: MarkupNode | null;
+  }
+
+  export interface MarkupText {
+    readonly text: string;
+    readonly source?: string;
+    readonly parent: MarkupNode | null;
+  }
+
+  export interface MarkupMarker {
+    readonly marker: true;
+    readonly parent: MarkupNode | null;
+  }
+
+  export type MarkupNode = MarkupElement | MarkupText | MarkupMarker;
+
   export class MarkupBuilder {
     static voidElements: Set<string>;
-    serialize(node: object): string;
+    serialize(node: MarkupNode): string;
   }
-  export interface MarkupBuilder extends Builder<object, object>, TemplateBuilder<object, object> {}
+  export interface MarkupBuilder
+    extends Builder<MarkupNode, MarkupNode>, TemplateBuilder<MarkupNode, MarkupNode> {}
 
   export const markup: MarkupBuilder;
-  export function serialize(node: object): string;
+  export function serialize(node: MarkupNode): string;
 }

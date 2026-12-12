@@ -1,6 +1,7 @@
 /* ꙋ temtie · builder · markup.js — the markup medium: an object tree, serialized on demand */
 /// <reference path="../types.d.ts" />
 /** @import { Builder, TemplateBuilder } from 'temtie' */
+/** @import { MarkupNode } from 'temtie/builder/markup.js' */
 
 import { compileTemplate } from '../parser.js';
 
@@ -159,8 +160,8 @@ function decodeEntities(text) {
 }
 
 /**
- * @implements {Builder<object, object>}
- * @implements {TemplateBuilder<object, object>}
+ * @implements {Builder<MarkupNode, MarkupNode>}
+ * @implements {TemplateBuilder<MarkupNode, MarkupNode>}
  */
 export class MarkupBuilder {
   static voidElements = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
